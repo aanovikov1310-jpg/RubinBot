@@ -598,6 +598,7 @@ class _CompatCursor:
         raw = sql.strip().rstrip(";")
         if raw.upper().startswith("CREATE TABLE"):
             raw = raw.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+            raw = _db_re.sub(r"\bINTEGER\b", "BIGINT", raw, flags=_db_re.I)
         # Compatibility for the one SQLite schema-inspection statement.
         m = _db_re.match(r"PRAGMA\s+table_info\((\w+)\)", raw, _db_re.I)
         if m:
@@ -676,7 +677,7 @@ USER_COLS = {
     "banned_until": "INTEGER DEFAULT 0", "muted_until": "INTEGER DEFAULT 0", "ban_reason": "TEXT DEFAULT ''",
     "mute_reason": "TEXT DEFAULT ''", "total_wins": "INTEGER DEFAULT 0", "total_losses": "INTEGER DEFAULT 0",
     "total_games": "INTEGER DEFAULT 0", "total_games_day": "INTEGER DEFAULT 0", "last_game_day": "INTEGER DEFAULT 0",
-    "referral_code": "TEXT DEFAULT ''", "referred_by": "INTEGER DEFAULT 0", "referral_earnings": "INTEGER DEFAULT 0",
+    "referral_code": "TEXT DEFAULT ''", "referred_by": "BIGINT DEFAULT 0", "referral_earnings": "INTEGER DEFAULT 0",
     "referral_percent": "INTEGER DEFAULT 2", "referral_withdrawn": "INTEGER DEFAULT 0",
     "created_at": "INTEGER DEFAULT 0", "is_anonymous": "INTEGER DEFAULT 0", "last_spin_time": "INTEGER DEFAULT 0",
     "about_text": "TEXT DEFAULT ''", "rank_title": "TEXT DEFAULT 'Новичок'", "custom_username": "TEXT DEFAULT ''",
@@ -739,6 +740,34 @@ def ensure_cols(table: str, cols: Dict[str, str]):
                 log.warning("ALTER %s.%s: %s", table, name, e)
 
 
+def pg_bigint_v1():
+    """PostgreSQL: Telegram ID не влезают в INTEGER — переводим ID-колонки в BIGINT."""
+    if not DATABASE_URL:
+        return
+    if kv_get("pg:bigint:v1"):
+        return
+    try:
+        rows = q("SELECT c.table_name, c.column_name FROM information_schema.columns c "
+                 "WHERE c.table_schema=current_schema() AND c.data_type IN ('integer','smallint') "
+                 "AND EXISTS (SELECT 1 FROM information_schema.tables t "
+                 "WHERE t.table_schema=c.table_schema AND t.table_name=c.table_name "
+                 "AND t.table_type='BASE TABLE')")
+        failed = False
+        for r in rows:
+            table = str(r["table_name"]).replace('"', '""')
+            col = str(r["column_name"]).replace('"', '""')
+            try:
+                x(f'ALTER TABLE "{table}" ALTER COLUMN "{col}" TYPE BIGINT')
+                log.info("Postgres: %s.%s -> BIGINT", table, col)
+            except Exception as e:
+                failed = True
+                log.warning("Postgres ALTER %s.%s: %s", table, col, e)
+        if not failed:
+            kv_set("pg:bigint:v1", "1")
+    except Exception:
+        log.exception("pg_bigint_v1")
+
+
 def init_db():
     if DATABASE_URL:
         # PostgreSQL schema: replace SQLite AUTOINCREMENT with BIGSERIAL.
@@ -758,11 +787,12 @@ def init_db():
     ensure_cols("users", USER_COLS)
     for t, cols in EXTRA_COLS.items():
         ensure_cols(t, cols)
+    init_tables()
+    pg_bigint_v1()
     x("INSERT OR IGNORE INTO treasury(id,balance_coin,balance_point,updated_at) VALUES(1,?,0,?)", (TREASURY_START, now()))
     x("INSERT OR IGNORE INTO treasury_settings(id) VALUES(1)")
     x("INSERT OR IGNORE INTO event_progress(id,boss_hp,boss_max,day,season) VALUES(1,0,0,'',1)")
     log.info("База данных готова: %s", "PostgreSQL" if DATABASE_URL else DB_FILE)
-    init_tables()
     seed_nft_archive()
 
 
@@ -898,32 +928,11 @@ def _spend_main(uid: int, n: int, col: str) -> bool:
 
 
 def spend(uid: int, n: int, col: str = "balance_coin", use_card: bool = True) -> bool:
-    """Списание RCOIN. Если карта прикреплена к балансу — сначала платим с неё."""
+    """Списание с общего баланса. Карта и баланс — один и тот же счёт."""
     n = int(n)
     if n <= 0 or col not in ("balance_coin", "balance_point", "stars_balance"):
         return False
-    if col != "balance_coin" or not use_card:
-        return _spend_main(uid, n, col)
-    d = card_get(uid)
-    if not (d.get("owned") and d.get("linked")):
-        return _spend_main(uid, n, col)
-    keeper = int(d.get("keeper") or 0)
-    row = q("SELECT balance_coin FROM users WHERE user_id=?", (uid,), one=True)
-    main = int(row["balance_coin"] or 0) if row else 0
-    if keeper + main < n:
-        return False
-    from_card = min(keeper, n)
-    if from_card:
-        d["keeper"] = keeper - from_card
-        card_save(uid, d)
-        ledger_add(uid, -from_card, "списание с карты")
-    rest = n - from_card
-    if rest and not _spend_main(uid, rest, col):
-        d2 = card_get(uid)
-        d2["keeper"] = int(d2.get("keeper") or 0) + from_card
-        card_save(uid, d2)
-        return False
-    return True
+    return _spend_main(uid, n, col)
 
 
 def treasury_get() -> int:
@@ -4560,7 +4569,7 @@ def nft_card(n: dict) -> str:
         pins.append("в профиле")
     head = (f"<b>{esc(n['name'])}</b> · Telegram\n"
             f"<code>{'·' * 21}</code>\n"
-            f"🗒 <b>Уникальный номер:</b> #{num} · бирка № {int(n.get('art_no') or n['id']):03d}\n"
+            f"🗒 <b>Уникальный номер:</b> #{num} · бирка № {int(n.get('art_no') or n['id'])}\n"
             f"🏷 <b>Тираж:</b> {num}/{total}\n"
             f"⏰ <b>Куплен:</b> {nft_minted_at(n)}\n"
             f"💎 <b>Цена:</b> {price} RCOIN\n"
@@ -4614,7 +4623,7 @@ def nft_upgrade(uid: int, nid: int) -> Tuple[bool, str, Optional[dict]]:
       (level, rarity, val, model, background, art_style, art_no, art_seed, n["id"], uid))
     make_nft_image(n["id"])
     n2 = q("SELECT * FROM nft_items WHERE id=?", (n["id"],), one=True)
-    return True, f"Новая модель: {model} · фон: {background} · узор: {art_style} · № {art_no:03d}", n2
+    return True, f"Новая модель: {model} · фон: {background} · узор: {art_style} · № {art_no}", n2
 
 
 def inv_get(uid: int) -> List[dict]:
@@ -8261,13 +8270,8 @@ function cardRender(){
     +'<p class="tiny">Скин: <b>'+(names[CARD.color]||'Синий')+'</b> · нажми на замок, чтобы купить</p>';
   var kb=document.getElementById('keeperBox');
   if(kb){
-    var linked=!!CARD.linked;
-    kb.innerHTML='<div class="cardHead"><b>Баланс карты</b><span class="chip'+(linked?' ok':'')+'">'+fmt(CARD.keeper||0)+' RCOIN</span></div>'
-      +'<div class="betrow"><input id="kpAmt" type="number" inputmode="numeric" min="1" step="1000" placeholder="Сумма">'
-      +'<button class="mini" onclick="keeperTop(1)">Пополнить</button>'
-      +'<button class="mini" onclick="keeperTop(0)">Снять</button></div>'
-      +'<div class="rowz"><button class="btn ghost" onclick="cardLink()">'+(linked?'Открепить от баланса':'Прикрепить к балансу')+'</button></div>'
-      +'<p class="tiny">'+(linked?'Карта прикреплена: все покупки списываются с неё, остаток — с основного баланса.':'Прикрепи карту — и все покупки будут проходить через неё.')+'</p>';
+    kb.innerHTML='<div class="cardHead"><b>Баланс карты</b><span class="chip ok">'+fmt(CARD.keeper||0)+' RCOIN</span></div>'
+      +'<p class="tiny">Карта привязана к основному балансу. «С баланса» и «С карты» — это один и тот же счёт, два способа оплаты.</p>';
   }
   cardBind();
   cardNumAnim(document.getElementById('bcNum'), CARD.uid||0);
@@ -8598,7 +8602,7 @@ function upgradeNft(id){
     showSheet('<div style="text-align:center"><span class="chip a">УЛУЧШЕНИЕ</span>'
       +'<img class="fullimg" src="'+safe(it.url)+'" alt="" style="margin:10px 0">'
       +'<h3>'+safe(it.name)+' <span class="chip">#'+it.id+'</span></h3>'
-      +'<p class="sub" style="margin-top:5px">'+safe(it.rarity)+' · '+safe(it.model)+' · '+safe(it.background)+' · № '+String(it.art_no||0).padStart(3,'0')+' · уровень '+it.level+'</p>'
+      +'<p class="sub" style="margin-top:5px">'+safe(it.rarity)+' · '+safe(it.model)+' · '+safe(it.background)+' · № '+it.art_no+' · уровень '+it.level+'</p>'
       +'<button class="btn" style="margin-top:12px" onclick="closeModal()">Готово</button></div>');
     haptic(); confetti(90); toast('Редкость: '+it.rarity);
   });
@@ -8614,7 +8618,8 @@ function openAdminCreate(){
     +'<label>Номер на бирке (0 — как ID)</label><input id="acArtNo" type="number" min="0" value="0" inputmode="numeric">'
     +'<label>Редкость</label><select id="acRar"><option value="none">Без редкости (откроется после улучшения)</option><option value="rare">Редкий</option><option value="epic">Эпический</option></select>'
     +'<label>Модель</label><input id="acModel" type="text" placeholder="Модель 01–96 (пусто — случайная)">'
-    +'<label>Фон</label><select id="acBg"><option value="">Случайный</option><option>Чёрный бархат</option><option>Обсидиан</option><option>Дым</option><option>Нуар</option><option>Оникс</option><option>Полночь</option><option>Рубиновый</option><option>Чёрное золото</option><option>Аврора</option><option>Космос</option><option>Неон</option><option>Изумруд</option><option>Сакура</option><option>Платина</option><option>Кровь</option><option>Золотой</option></select>'
+    +'<label>Фон</label><select id="acBg"><option value="">Случайный</option><option>Жёлтый</option><option>Синий</option><option>Голубой</option><option>Красный</option><option>Рубиновый</option><option>Зелёный</option><option>Изумруд</option><option>Фиолетовый</option><option>Розовый</option><option>Оранжевый</option><option>Неон</option><option>Золотой</option><option>Сакура</option><option>Космос</option><option>Монохром</option><option>Чёрный</option><option>Белый</option><option>Платина</option></select>'
+    +'<label>Узор</label><select id="acStyle"><option value="">Случайный</option><option>gamepad</option><option>snake</option><option>dice</option><option>hearts</option><option>arrows</option><option>snow</option><option>flames</option><option>sakura</option><option>planet</option><option>hex</option><option>stars</option><option>grid</option><option>waves</option><option>bokeh</option><option>rays</option></select>' 
     +'<label>Своё фото (необязательно)</label><input id="acFile" type="file" accept="image/*">'
     +'<button class="btn" style="margin-top:12px" onclick="adminCreate()">Создать</button>'
     +'<p class="tiny" style="margin-top:8px">Номер должен быть свободен. Фото до 8 МБ, картинка генерируется на сервере.</p></div>');
@@ -8622,7 +8627,7 @@ function openAdminCreate(){
 function adminCreate(){
   var name=($('acName').value||'').trim(); if(!name) return toast('Введи название');
   var rar=$('acRar').value, body={name:name, number:num($('acNum').value), art_no:num($('acArtNo').value),
-    model:$('acModel').value, background:$('acBg').value, rarity:(rar==='none'?'common':rar)};
+    model:$('acModel').value, background:$('acBg').value, art_style:$('acStyle').value, rarity:(rar==='none'?'common':rar)};
   var f=$('acFile').files && $('acFile').files[0];
   if(!f){ return send(); }
   if(f.size>8*1024*1024) return toast('Фото до 8 МБ');
@@ -9647,7 +9652,7 @@ def card_get(uid: int) -> dict:
     d.setdefault("owned", False)
     d.setdefault("color", CARD_COLORS[0])
     d.setdefault("colors", [CARD_COLORS[0]])
-    d.setdefault("linked", False)
+    d.setdefault("linked", True)
     d.setdefault("nfts", [])
     return d
 
@@ -9659,35 +9664,31 @@ def card_save(uid: int, d: dict):
 def card_grant(uid: int) -> dict:
     d = card_get(uid)
     d["owned"] = True
+    d["linked"] = True
     d["bought"] = now()
     card_save(uid, d)
     return d
 
 
 def card_keeper(uid: int) -> int:
-    return int(card_get(uid).get("keeper") or 0)
+    """Баланс карты = основной баланс (один счёт, два способа оплаты)."""
+    try:
+        return int(get_user(uid)["balance_coin"] or 0)
+    except Exception:
+        return 0
 
 
 def card_keeper_add(uid: int, amount: int) -> bool:
-    d = card_get(uid)
-    if not d.get("owned"):
+    if not card_get(uid).get("owned"):
         return False
-    d["keeper"] = int(d.get("keeper") or 0) + max(0, int(amount))
-    card_save(uid, d)
+    add_coin(uid, int(amount))
     return True
 
 
 def card_keeper_take(uid: int, amount: int) -> bool:
-    d = card_get(uid)
-    if not d.get("owned"):
+    if not card_get(uid).get("owned"):
         return False
-    k = int(d.get("keeper") or 0)
-    amount = int(amount)
-    if amount <= 0 or k < amount:
-        return False
-    d["keeper"] = k - amount
-    card_save(uid, d)
-    return True
+    return spend(uid, int(amount))
 
 
 def card_buy_coins(uid: int) -> dict:
@@ -9703,7 +9704,7 @@ def card_buy_coins(uid: int) -> dict:
 
 def api_card_state(u, body):
     d = card_get(u["user_id"])
-    d.update({"ok": True, "keeper": int(d.get("keeper") or 0),
+    d.update({"ok": True, "keeper": card_keeper(u["user_id"]), "linked": True,
               "price_coins": CARD_PRICE_COINS, "price_stars": CARD_PRICE_STARS,
               "all_colors": CARD_COLORS, "color_prices": CARD_COLOR_PRICES,
               "color_names": CARD_COLOR_NAMES, "uid": u["user_id"]})
@@ -9715,9 +9716,12 @@ def api_card_link(u, body):
     d = card_get(uid)
     if not d.get("owned"):
         return w_err("Сначала купи карту")
-    d["linked"] = not bool(d.get("linked"))
+    d["linked"] = True
+    d.pop("keeper", None)
     card_save(uid, d)
-    return {"ok": True, "card": d, "linked": d["linked"]}
+    res = api_card_state(u, {})
+    res["linked"] = True
+    return res
 
 
 def api_card_buy_color(u, body):
@@ -9751,38 +9755,36 @@ def api_card_buy(u, body):
 
 
 def api_card_topup(u, body):
-    uid = u["user_id"]
-    if not card_get(uid).get("owned"):
-        return w_err("Сначала купи карту")
-    try:
-        amt = int(float(body.get("amount") or 0))
-    except (TypeError, ValueError):
-        return w_err("Введи сумму")
-    if amt < 1:
-        return w_err("Сумма должна быть больше нуля")
-    if not spend(uid, amt, use_card=False):
-        return w_err("Недостаточно RCOIN на основном балансе")
-    card_keeper_add(uid, amt)
-    d = card_get(uid)
-    return {"ok": True, "card": d, "keeper": d["keeper"]}
+    return w_err("Карта привязана к основному балансу — отдельного пополнения нет")
 
 
 def api_card_withdraw(u, body):
-    uid = u["user_id"]
-    d = card_get(uid)
-    if not d.get("owned"):
-        return w_err("Сначала купи карту")
+    return w_err("Карта привязана к основному балансу — снимать нечего")
+
+
+def card_merge_v1():
+    """Переносит старый отдельный баланс карты на основной счёт (один кошелёк)."""
+    if kv_get("card:merge:v1"):
+        return
     try:
-        amt = int(float(body.get("amount") or 0))
-    except (TypeError, ValueError):
-        return w_err("Введи сумму")
-    if amt < 1:
-        return w_err("Сумма должна быть больше нуля")
-    if not card_keeper_take(uid, amt):
-        return w_err("На карте не хватает RCOIN")
-    add_coin(uid, amt)
-    d = card_get(uid)
-    return {"ok": True, "card": d, "keeper": d["keeper"]}
+        for r in q("SELECT key, value FROM kv WHERE key LIKE 'card:%'"):
+            try:
+                uid = int(str(r["key"]).split(":", 1)[1])
+                d = json.loads(r["value"] or "{}")
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            old = int(d.get("keeper") or 0)
+            if old > 0:
+                add_coin(uid, old)
+            d["keeper"] = 0
+            d["linked"] = True
+            card_save(uid, d)
+        kv_set("card:merge:v1", "1")
+        log.info("Баланс карт объединён с основным")
+    except Exception:
+        log.exception("card_merge_v1")
 
 
 def api_card_save(u, body):
@@ -11203,6 +11205,8 @@ async def main():
         return
     init_db()
     ledger_schema()
+    pg_bigint_v1()
+    card_merge_v1()
     normalize_balances()
     reset_nft_collection_v8()
     seed_nft_archive()
@@ -13309,7 +13313,7 @@ def redu_card_png(level: int = 1) -> bytes:
 
 
 # ===================== REDO ART V2: модель, фон, узор, бирка =====================
-REDU_ART_VERSION = 10
+REDU_ART_VERSION = 11
 _REDU_CUT: Optional[Image.Image] = None
 _REDU_LOGO: Optional[Image.Image] = None
 _REDU_FONTS: Dict[Tuple[bool, int], Any] = {}
@@ -13440,7 +13444,7 @@ def _redu_logo() -> Image.Image:
         return _REDU_LOGO
     src = Image.open(REDU_PATH).convert("RGBA")
     sw, sh = src.size
-    src = src.crop((int(sw * 0.012), int(sh * 0.029), int(sw * 0.315), int(sh * 0.460)))
+    src = src.crop((int(sw * 0.015), int(sh * 0.020), int(sw * 0.335), int(sh * 0.470)))
     w, h = src.size
     px = src.load()
     seen = bytearray(w * h)
@@ -13469,6 +13473,13 @@ def _redu_logo() -> Image.Image:
             if 0 <= nx < w and 0 <= ny < h and not seen[ny * w + nx] and white(nx, ny):
                 seen[ny * w + nx] = 1
                 q.append((nx, ny))
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            if not a:
+                continue
+            if (r > b + 8 and r > 70) or (x < 4 and r > 235 and g > 235 and b > 235):
+                px[x, y] = (r, g, b, 0)
     bbox = src.getbbox()
     _REDU_LOGO = src.crop(bbox) if bbox else src
     return _REDU_LOGO
@@ -13777,7 +13788,7 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
                   fill=tag_bg + (255,), outline=light + (235,), width=3)
         d.line((tx - 26, ty + th // 2 - 8, tx - 4, ty + th // 2 - 20),
                fill=light + (200,), width=3)
-        d.text((tx + 40, ty + 14), f"№ {art_no:03d}", font=_redu_font(True, 34),
+        d.text((tx + 40, ty + 14), f"№ {art_no}", font=_redu_font(True, 34),
                fill=tag_text)
         d.text((tx + 40, ty + 60), model[:18], font=_redu_font(True, 21), fill=tag_sub)
         d.text((tx + 40, ty + 88), "RUBIN GIFT", font=_redu_font(True, 12),
@@ -13799,7 +13810,7 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
 
 def redo_models_v1():
     """Одноразово выдаёт всем старым NFT новую модель, чистый фон, узор и номер."""
-    if kv_get("redo_models:v1"):
+    if kv_get("redo_models:v3"):
         return
     try:
         rows = q("SELECT id FROM nft_items")
@@ -13810,7 +13821,7 @@ def redo_models_v1():
             style = random.choice(skin["patterns"])
             x("UPDATE nft_items SET model=?, background=?, art_style=?, art_no=?, art_seed=? WHERE id=?",
               (model, bg, style, next_art_no(), random.randint(1, 2_000_000_000), r["id"]))
-        kv_set("redo_models:v1", "1")
+        kv_set("redo_models:v3", "1")
         log.warning("Модели Redo обновлены: %s NFT", len(rows))
     except Exception:
         log.exception("redo_models_v1")
@@ -13824,7 +13835,7 @@ def redo_archive_v1():
         rows = q("SELECT id FROM nft_archive")
         for r in rows:
             x("UPDATE nft_archive SET name=?, model=?, background=? WHERE id=?",
-              (f"Redo #{int(r['id']):04d}", random.choice([m[0] for m in MODELS]),
+              (f"Redo #{int(r['id'])}", random.choice([m[0] for m in MODELS]),
                _premium_bg(int(r["id"])), r["id"]))
         kv_set("redo_archive:v1", "1")
         log.warning("Архив переведён на Redo: %s лотов", len(rows))
@@ -14258,16 +14269,27 @@ async def send_balance(message: Message, uid: int):
     public = nft_public_url(url)
     text = balance_text(uid)
     markup = balance_kb(uid)
-    preview = LinkPreviewOptions(url=public, prefer_large_media=True, show_above_text=True) if public else None
-    await message.reply(text, reply_markup=markup, link_preview_options=preview)
+    if public:
+        try:
+            await message.reply_photo(photo=public, caption=text[:1024], reply_markup=markup,
+                                      parse_mode=ParseMode.HTML)
+            return
+        except Exception:
+            log.warning("balance photo failed", exc_info=True)
+    await message.reply(text, reply_markup=markup)
 
 
 async def send_profile_photo(message: Message, uid: int):
     url, cap = nft_photo(uid, "profile")
     public = nft_public_url(url)
     text = (f"{E('profile')} <b>Профиль</b>\n{rank_line(uid)}\n{cap}").strip()
-    preview = LinkPreviewOptions(url=public, prefer_large_media=True, show_above_text=True) if public else None
-    await message.reply(text, link_preview_options=preview)
+    if public:
+        try:
+            await message.reply_photo(photo=public, caption=text[:1024], parse_mode=ParseMode.HTML)
+            return
+        except Exception:
+            log.warning("profile photo failed", exc_info=True)
+    await message.reply(text)
 
 
 @dp.callback_query(F.data == "bal:main")
@@ -15689,7 +15711,7 @@ def archive_add(nft: dict, price: int = 0) -> None:
     model = str(nft.get("model") or "").strip() or "Стандартный"
     num = int(nft.get("art_no") or idx)
     x("INSERT INTO nft_archive(rarity,name,photo,model,background,price,created_at) VALUES(?,?,?,?,?,?,?)",
-      (nft.get("rarity") or "epic", f"Redo #{num:04d}", nft.get("photo") or "🔷",
+      (nft.get("rarity") or "epic", f"Redo #{num}", nft.get("photo") or "🔷",
        model, bg, int(price), now()))
 
 
@@ -15877,7 +15899,7 @@ def upg_spin(uid: int, ids, bet: int = 0, target: str = "", mode: str = "") -> d
             x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
               (uid, ids[0], best["rarity"], "win", chance, now()))
             return {"ok": True, "win": True, "chance": chance, "nft_id": new_id,
-                    "name": f"Redo #{new_id:04d}", "rarity": RARITY_NAME.get(rarity, rarity),
+                    "name": f"Redo #{new_id}", "rarity": RARITY_NAME.get(rarity, rarity),
                     "url": f"/nft/{new_id}?v={now()}"}
         if pool:
             pick = random.choice(pool)
@@ -15896,7 +15918,7 @@ def upg_spin(uid: int, ids, bet: int = 0, target: str = "", mode: str = "") -> d
             x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
               (uid, ids[0], best["rarity"], "win", chance, now()))
             return {"ok": True, "win": True, "chance": chance, "nft_id": new_id,
-                    "name": f"Redo #{new_id:04d}", "rarity": RARITY_NAME.get(pick["rarity"], pick["rarity"]),
+                    "name": f"Redo #{new_id}", "rarity": RARITY_NAME.get(pick["rarity"], pick["rarity"]),
                     "url": f"/nft/{new_id}?v={now()}"}
         # Архив пуст. В режиме «только NFT» выдаём свежую модель с чёрным фоном,
         # чтобы игрок никогда не получал коины вместо предмета.
@@ -15906,7 +15928,7 @@ def upg_spin(uid: int, ids, bet: int = 0, target: str = "", mode: str = "") -> d
             x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
               (uid, ids[0], best["rarity"], "win", chance, now()))
             return {"ok": True, "win": True, "chance": chance, "nft_id": new_id,
-                    "name": f"Redo #{new_id:04d}", "rarity": RARITY_NAME.get(rarity, rarity),
+                    "name": f"Redo #{new_id}", "rarity": RARITY_NAME.get(rarity, rarity),
                     "url": f"/nft/{new_id}?v={now()}"}
         coins = max(int(stake * 1.5), RARITY_BASE.get(best["rarity"], 50_000))
         over = add_coin(uid, coins)
