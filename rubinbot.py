@@ -39,6 +39,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl
 
+import aiohttp
 from aiohttp import web
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -690,6 +691,7 @@ USER_COLS = {
     "ev_wheel_last": "INTEGER DEFAULT 0", "ev_points": "INTEGER DEFAULT 0",
     "db5_streak": "INTEGER DEFAULT 0", "db5_last_day": "TEXT DEFAULT ''",
     "archive_coin": "INTEGER DEFAULT 0", "mine_pending": "INTEGER DEFAULT 0", "mine_last": "INTEGER DEFAULT 0",
+    "sub_rank": "TEXT DEFAULT ''", "avatar": "TEXT DEFAULT ''",
 }
 SCHEMA = [
     "CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY)",
@@ -4219,6 +4221,7 @@ PREMIUM_BGS = list(REDU_SKINS.keys())
 
 # 96 моделей Redo из набора стикеров. Файлы: assets/models/redu_001.png ... redu_096.png
 REDU_MODEL_DIR = Path(__file__).with_name("assets") / "models"
+REDU_MODEL_CACHE = NFT_DIR / "models"
 REDU_MODEL_NAMES = [f"Модель {i:02d}" for i in range(1, 97)]
 MODELS += [(name, 1.0 + (i % 5) * 0.2, 4) for i, name in enumerate(REDU_MODEL_NAMES, 1)]
 REDU_EMOJI_IDS = [
@@ -4342,14 +4345,12 @@ def case_open(uid: int, key: str) -> dict:
     if not spend(uid, c["price"]):
         return {"ok": False, "err": f"Нужно {fmt(c['price'])} RCOIN"}
     name = random.choice(c["names"])
-    model = random.choice(REDU_MODEL_NAMES)
-    bg = random.choices(BGS, weights=[w for _, _, w in BGS])[0][0]
     nid = make_nft(uid, name, "common", "blank", f"Из кейса «{c['name']}». Арт откроется после улучшения.",
-                   c["price"] * 2, model=model, background=bg)
+                   c["price"] * 2)
     make_nft_image(nid)
     n = q("SELECT * FROM nft_items WHERE id=?", (nid,), one=True)
     item = nft_public(n)
-    return {"ok": True, "id": nid, "name": item["name"], "model": model, "case": c["name"],
+    return {"ok": True, "id": nid, "name": item["name"], "model": item["model"], "case": c["name"],
             "url": item["url"], "balance": get_user(uid)["balance_coin"],
             "item": item}
 
@@ -4390,13 +4391,20 @@ def make_nft(owner: int, name: str, rarity: str, photo: str = None, desc: str = 
     if photo is None:
         photo = next((e for n, e in nft_pool(rarity) if n == name), random.choice(PHOTOS))
     price = price or RARITY_BASE.get(rarity, 50_000)
-    model = model or random.choice(REDU_MODEL_NAMES)
-    background = bg_label(background or random.choices(BGS, weights=[w for _, _, w in BGS])[0][0])
-    if background not in REDU_SKINS:
-        background = random.choice(PREMIUM_BGS)
-    skin = REDU_SKINS[background]
+    full_art = (str(model or "").strip() not in ("", "Стандартный")) or (
+        str(background or "").strip() not in ("", "Белый", "Обычный"))
+    if full_art:
+        model = model or random.choice(REDU_MODEL_NAMES)
+        background = bg_label(background or random.choice(PREMIUM_BGS))
+        if background not in REDU_SKINS:
+            background = random.choice(PREMIUM_BGS)
+        skin = REDU_SKINS[background]
+        art_style = random.choice(skin["patterns"])
+    else:
+        model = "Стандартный"
+        background = "Белый"
+        art_style = ""
     art_no = next_art_no()
-    art_style = random.choice(skin["patterns"])
     art_seed = random.randint(1, 2_000_000_000)
     if nft_id and int(nft_id) > 0:
         nft_id = int(nft_id)
@@ -6950,6 +6958,10 @@ def a_me(u, body):
             "balance": u["balance_coin"], "rbp": u["balance_point"], "games": stats["n"] or 0,
             "wins": u["total_wins"] or stats["w"] or 0, "lost": int(stats["lost"] or 0),
             "rank": u["rank_title"] or "Новичок",
+            "sub_rank": sub_info(uid)["key"],
+            "sub_title": sub_info(uid)["title"],
+            "sub_emoji": sub_info(uid)["emoji"],
+            "avatar_url": f"/avatar/{uid}.png?v={u.get('avatar')}" if u.get("avatar") else "",
             "premium": is_premium(uid),
             "is_admin": is_admin(uid),
             "ticker": ui_ticker(),
@@ -7715,6 +7727,14 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 .bcDot.lock{opacity:.45;position:relative}
 .bcDot.lock:after{content:"";position:absolute;inset:7px;border-radius:50%;background:rgba(0,0,0,.55)}
 .mkArt img{width:100%;height:100%;object-fit:cover;border-radius:18px;display:block}
+.tower-grid{display:flex;flex-direction:column;gap:7px;margin:12px 0}
+.tower-row{display:grid;gap:7px}
+.tower-cell{aspect-ratio:1;border-radius:14px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);color:#fff;font-size:22px;display:grid;place-items:center}
+.tower-cell.active{background:linear-gradient(150deg,rgba(124,92,255,.55),rgba(79,139,255,.35));border-color:rgba(160,140,255,.8);box-shadow:0 8px 20px rgba(124,92,255,.22)}
+.tower-cell.safe{background:linear-gradient(150deg,rgba(76,224,164,.55),rgba(30,130,100,.35));border-color:rgba(76,224,164,.7)}
+.tower-cell.bomb{background:linear-gradient(150deg,rgba(255,84,112,.55),rgba(120,20,40,.4));border-color:rgba(255,84,112,.7)}
+.tower-cell.locked{opacity:.35}
+.tower-cell:disabled{cursor:default}
 </style>
 </head>
 <body>
@@ -8016,6 +8036,10 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
       <div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div>
       <div class="skel"></div><div class="skel"></div>
     </div>
+    <div class="glass"><div class="lbl">Башня</div>
+      <p class="muted">Поднимайся по этажам, обходи мины и забирай множитель.</p>
+      <button class="btn" onclick="go('tower')"><svg class="i sm"><use href="#i-bolt"/></svg>Играть в башню</button>
+    </div>
     <div class="glass"><div class="lbl">В чатах</div>
       <p class="muted">Мафия и Бункер запускаются командой в группе, играют по кнопкам и пишут роли в личку.</p>
       <button class="btn" onclick="tgCmd('mafia')"><svg class="i sm"><use href="#i-cards"/></svg>/mafia</button>
@@ -8027,6 +8051,23 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
       <a class="btn" id="dbLink" href="#" target="_blank" rel="noopener">Скачать файл базы</a>
       <label class="btn ghost" for="dbUpload">Загрузить файл базы</label>
       <input id="dbUpload" type="file" accept=".db,.sqlite,.sqlite3" style="display:none" onchange="dbUploadFile(this)">
+    </div>
+  </section>
+<section id="tower" class="page">
+    <div class="glass hi hero">
+      <div class="lbl">Башня</div>
+      <div class="amt"><b id="towerMult">x1.00</b><span>множитель</span></div>
+      <p class="muted">Выбирай клетку на каждом этаже. Мины — проигрыш, «Забрать» — фиксирует выигрыш.</p>
+    </div>
+    <div class="glass pad">
+      <div class="betrow">
+        <input id="towerBet" type="number" inputmode="numeric" min="1000" step="1000" value="100000" placeholder="Ставка">
+        <select id="towerBombs" style="max-width:110px"><option value="1">1 мина</option><option value="2">2 мины</option><option value="3">3 мины</option></select>
+        <button class="mini" onclick="towerStart()">Начать</button>
+      </div>
+      <div id="towerGrid" class="tower-grid"></div>
+      <div class="rowz"><button class="btn ghost" onclick="towerCash()">Забрать выигрыш</button></div>
+      <p class="tiny" id="towerInfo">Ставка списывается при старте.</p>
     </div>
   </section>
 <section id="profile" class="page">
@@ -8042,6 +8083,8 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
         <div class="glass st"><span>RBP</span><b id="pRbp">0</b></div>
       </div>
       <a class="btn ghost" style="margin-top:10px" href="https://t.me/RubinHelpSBbot" target="_blank" rel="noopener"><svg class="i sm"><use href="#i-support"/></svg>Поддержка @RubinHelpSBbot</a>
+      <label class="btn ghost" style="margin-top:8px;cursor:pointer"><svg class="i sm"><use href="#i-image"/></svg>Сменить аватар
+        <input id="avaFile" type="file" accept="image/*" style="display:none" onchange="avatarUpload(this)"></label>
     </div>
     <div class="glass pad" style="margin-top:10px">
       <div class="h"><h2>Тема и обои</h2><span class="chip a">свои</span></div>
@@ -8066,6 +8109,15 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
       <label>Бонус в арену, RCOIN</label>
       <div class="betrow"><input id="admArenaBonus" type="number" min="0" step="1000" value="1000000" inputmode="numeric">
         <button class="mini" onclick="adminArenaBonus()">В банк</button></div>
+      <label>Выдать подписку (только владелец)</label>
+      <div class="betrow">
+        <input id="admSubUid" type="number" inputmode="numeric" placeholder="ID игрока">
+        <select id="admSubRank" style="max-width:130px">
+          <option value="">Снять</option><option value="ultra">ULTRA</option><option value="edit">EDIT</option>
+          <option value="gold">GOLD</option><option value="donate">DONATE</option><option value="owner">OWNER</option>
+        </select>
+        <button class="mini" onclick="adminSub()">Выдать</button>
+      </div>
       <p class="tiny" id="admStatus" style="margin-top:8px"></p>
     </div>
     <div class="glass pad" style="margin-top:10px">
@@ -8147,6 +8199,7 @@ function go(p){
   if(p==='upgrade'){ if(!NFTS.length) loadNfts(); loadArchive(); }
   if(p==='arena') arenaStart();
   if(p==='games') renderGames();
+  if(p==='tower') towerRender();
   if(p==='profile') cardLoad();
 }
 function keeperTop(add){
@@ -8489,11 +8542,11 @@ function boot(){
     applyTheme();
     var nm = j.name || 'Игрок';
     $('hName').textContent = nm; $('pName').textContent = nm;
-    $('pRank').textContent = j.rank || 'Новичок';
+    $('pRank').textContent = (j.rank || 'Новичок') + (j.sub_title ? ' · ' + j.sub_emoji + ' ' + j.sub_title : '');
     $('stGames').textContent = fmt(j.games); $('stWins').textContent = fmt(j.wins);
     $('stRank').textContent = j.rank || '—'; $('stLost').textContent = fmt(j.lost);
     $('pRbp').textContent = fmt(j.rbp);
-    var src = j.nft_profile_url || j.photo_url || '';
+    var src = j.avatar_url || j.nft_profile_url || j.photo_url || '';
     ['avaBox','pAva'].forEach(function(id){ var el=$(id);
       if(src){ el.innerHTML='<img src="'+safe(src)+'" alt="">'; } else el.textContent=(nm||'?').slice(0,1).toUpperCase(); });
     if(j.is_admin){ var b=$('adminCreateBtn'); if(b) b.classList.remove('hide');
@@ -8644,6 +8697,14 @@ function adminCreate(){
 }
 
 function admStatus(t){ var e=$('admStatus'); if(e) e.textContent=t||''; }
+function adminSub(){
+  var uid=num($('admSubUid').value), rank=$('admSubRank').value;
+  if(!uid) return toast('Введи ID игрока');
+  api('admin_sub',{user_id:uid,rank:rank}).then(function(j){
+    if(!j.ok) return toast(j.err||'Ошибка');
+    toast(j.msg||'Готово'); admStatus(j.msg||'');
+  });
+}
 function adminSaveTicker(){
   var text=($('admTicker').value||'').trim();
   if(!text) return toast('Введи текст');
@@ -9140,6 +9201,18 @@ function wallUpload(inp){
   fr.readAsDataURL(f); inp.value='';
 }
 function wallReset(){ store.del('rubin_wall'); applyTheme(); toast('Обои сброшены'); }
+function avatarUpload(inp){
+  var f=inp.files && inp.files[0]; if(!f) return;
+  if(f.size>8*1024*1024) return toast('Файл до 8 МБ');
+  var fr=new FileReader();
+  fr.onload=function(){
+    api('avatar_upload',{image:fr.result}).then(function(j){
+      if(!j.ok) return toast(j.err||'Не вышло');
+      toast('Аватар обновлён'); boot();
+    });
+  };
+  fr.readAsDataURL(f); inp.value='';
+}
 
 document.addEventListener('keydown', function(e){ if(e.key==='Escape') closeModal(); });
 eMode('nft', null);
@@ -9170,6 +9243,53 @@ var WEB_GAMES = [
   {id:'mafia', name:'Мафия', icon:'mafia', desc:'Роли в личку, ночь и город', grad:'linear-gradient(140deg,#141018,#c026d3)'},
   {id:'bunker', name:'Бункер', icon:'bunker', desc:'Катастрофа и 5 мест', grad:'linear-gradient(140deg,#15120c,#eab308)'}
 ];
+var TW = null;
+function towerRender(){
+  var g=$('towerGrid'); if(!g) return;
+  if(!TW){ g.innerHTML='<div class="empty">Нажми «Начать», чтобы подняться.</div>'; return; }
+  var rows=[];
+  for(var lvl=0; lvl<TW.levels; lvl++){
+    var row='<div class="tower-row" style="grid-template-columns:repeat('+TW.cols+',1fr)">';
+    for(var c=0;c<TW.cols;c++){
+      var cls='tower-cell', txt='•';
+      var picked = TW.picks[lvl]===c;
+      var bomb = TW.over && (TW.bombs[lvl]||[]).indexOf(c)>=0;
+      if(picked){ cls += bomb?' bomb':' safe'; txt = bomb?'💣':'💠'; }
+      else if(TW.over && bomb){ cls+=' bomb'; txt='💣'; }
+      else if(lvl>TW.picks.length){ cls+=' locked'; }
+      if(lvl===TW.picks.length && !TW.over){ cls+=' active'; txt='?'; }
+      row += '<button class="'+cls+'" '+(lvl===TW.picks.length&&!TW.over?'onclick="towerPick('+c+')"':'disabled')+'>'+txt+'</button>';
+    }
+    rows.push(row+'</div>');
+  }
+  g.innerHTML=rows.join('');
+  $('towerMult').textContent='x'+(TW.mult||1).toFixed(2);
+  $('towerInfo').textContent = TW.over ? (TW.status==='lost'?'💣 Мина. Ставка потеряна.':('Забрано: '+fmt(TW.payout)+' RCOIN')) : ('Пройдено '+TW.picks.length+' из '+TW.levels+' · следующий x'+(TW.next||1).toFixed(2));
+}
+function towerStart(){
+  var bet = num($('towerBet').value), bombs = parseInt($('towerBombs').value,10)||1;
+  api('web_tower',{action:'start',bet:bet,bombs:bombs}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    TW=j; if(j.balance!=null) setBal(j.balance); towerRender();
+  });
+}
+function towerPick(col){
+  if(!TW || TW.over) return;
+  api('web_tower',{action:'pick',sid:TW.sid,col:col}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    TW=j; if(j.balance!=null) setBal(j.balance); towerRender();
+    if(j.over){ haptic(); if(j.status==='won'){ confetti(80); toast('Забрано '+fmt(j.payout)+' RCOIN'); } else toast('Мина!'); }
+  });
+}
+function towerCash(){
+  if(!TW || TW.over) return;
+  api('web_tower',{action:'cash',sid:TW.sid}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    TW=j; if(j.balance!=null) setBal(j.balance); towerRender();
+    confetti(70); toast('Забрано '+fmt(j.payout)+' RCOIN');
+  });
+}
+
 function renderGames(){
   var box = document.getElementById('gamesGrid'); if(!box) return;
   var html = '';
@@ -9787,6 +9907,77 @@ def card_merge_v1():
         log.exception("card_merge_v1")
 
 
+def _hex_rgb(value: str, default=(59, 130, 246)):
+    try:
+        v = str(value or "").strip().lstrip("#")
+        if len(v) == 3:
+            v = "".join(c * 2 for c in v)
+        return tuple(int(v[i:i + 2], 16) for i in (0, 2, 4))
+    except Exception:
+        return default
+
+
+def keeper_card_png(uid: int) -> bytes:
+    """PNG карты Rubin Keeper для цитирования в балансе."""
+    d = card_get(uid)
+    u = get_user(uid) or {}
+    base = _hex_rgb(d.get("color"), (59, 130, 246))
+    W, H = 1000, 620
+    dark = _redu_mix(base, (0, 0, 0), 0.62)
+    light = _redu_mix(base, (255, 255, 255), 0.55)
+    sig = hashlib.md5((f"{uid}|{u.get('balance_coin')}|{d.get('color')}|"
+                       f"{d.get('nfts')}|keeper:v2").encode()).hexdigest()[:10]
+    path = NFT_DIR / f"keeper_{uid}_{sig}.png"
+    if path.is_file():
+        return path.read_bytes()
+    im = _redu_grad(W, H, base, dark)
+    im = _redu_glow(im, int(W * 0.18), int(H * 0.05), 420, light, 120)
+    im = _redu_glow(im, int(W * 0.88), int(H * 0.85), 360, dark, 100)
+    dr = ImageDraw.Draw(im, "RGBA")
+    dr.rounded_rectangle((18, 18, W - 18, H - 18), 36, outline=light + (120,), width=3)
+    dr.text((48, 40), "RUBIN KEEPER", font=_nft_font(True, 30), fill=(255, 255, 255, 235))
+    dr.text((50, 82), "BLACK COLLECTION", font=_nft_font(True, 14), fill=(255, 255, 255, 150))
+    bal = int(u.get("balance_coin") or 0)
+    dr.text((50, 150), f"{fmt(bal)}", font=_nft_font(True, 58), fill=(255, 255, 255, 245))
+    dr.text((54, 220), "RCOIN", font=_nft_font(True, 20), fill=(255, 255, 255, 185))
+    name = str(u.get("display_name") or u.get("first_name") or u.get("username") or "Игрок")[:22]
+    dr.text((50, H - 105), name.upper(), font=_nft_font(True, 24), fill=(255, 255, 255, 235))
+    num = 100000 + ((int(uid) * 7919) % 900000)
+    dr.text((50, H - 70), f"{str(num)[:4]} {str(num)[4:]}", font=_nft_font(True, 20),
+            fill=(255, 255, 255, 175))
+    # мини-модели, закреплённые на карте
+    try:
+        for idx, item in enumerate((d.get("nfts") or [])[:4]):
+            row = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (int(item.get("id") or 0), uid), one=True)
+            if not row:
+                continue
+            st = _redu_model_sticker(str(row.get("model") or ""))
+            if st is None:
+                continue
+            st = st.copy()
+            st = _redu_fit_height(st, 150)
+            x = int(W * 0.58) + (idx % 2) * 160
+            y = int(H * 0.18) + (idx // 2) * 160
+            im.alpha_composite(st, (x, y))
+    except Exception:
+        log.debug("keeper stickers", exc_info=True)
+    # блик
+    shine = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shine)
+    sd.polygon([(W * 0.62, 0), (W * 0.78, 0), (W * 0.42, H), (W * 0.26, H)],
+               fill=(255, 255, 255, 18))
+    im = Image.alpha_composite(im, shine)
+    out = io.BytesIO()
+    im.convert("RGB").save(out, "PNG", optimize=False, compress_level=4)
+    data = out.getvalue()
+    try:
+        NFT_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    except Exception:
+        pass
+    return data
+
+
 def api_card_save(u, body):
     uid = u["user_id"]
     d = card_get(uid)
@@ -9885,6 +10076,62 @@ def api_web_dice(u, body):
     return {"ok": True, "result": val, "win": win, "payout": payout, "balance": bal}
 
 
+def _tower_view(sid, bet, st, status, balance=0):
+    picks = list(st.get("picks") or [])
+    cols, b, levels = int(st["cols"]), int(st["b"]), int(st["levels"])
+    over = status != "active"
+    mult = climb_mult(cols, b, len(picks)) if picks else 1.0
+    if status == "lost":
+        mult = 0.0
+    return {"ok": True, "sid": sid, "bet": int(bet), "cols": cols, "b": b,
+            "levels": levels, "picks": picks, "over": over, "status": status,
+            "mult": round(mult, 2), "next": round(climb_mult(cols, b, len(picks) + 1), 2),
+            "payout": int(bet * mult) if picks else 0,
+            "bombs": st.get("bombs") if over else [], "balance": balance}
+
+
+def api_web_tower(u, body):
+    uid = u["user_id"]
+    action = str(body.get("action") or "start")
+    if action == "start":
+        try:
+            bet = int(float(body.get("bet") or 0))
+            bombs = max(1, min(3, int(body.get("bombs") or 1)))
+        except (TypeError, ValueError):
+            return w_err("Неверная ставка")
+        if bet < 1000 or bet > MAX_BET:
+            return w_err(f"Ставка от 1 000 до {fmt(MAX_BET)}")
+        if not spend(uid, bet):
+            return w_err("Недостаточно RCOIN")
+        sid = climb_start(uid, bet, "tower", bombs)
+        s = sess_get(sid)
+        return _tower_view(sid, bet, s["state"], s["status"], get_user(uid)["balance_coin"])
+    try:
+        sid = int(body.get("sid") or 0)
+    except (TypeError, ValueError):
+        return w_err("Игра не найдена")
+    s = sess_get(sid)
+    if not s or s.get("user_id") != uid or s.get("game") != "climb":
+        return w_err("Игра не найдена")
+    if action == "pick":
+        try:
+            col = int(body.get("col"))
+        except (TypeError, ValueError):
+            return w_err("Неверная клетка")
+        res = climb_pick(sid, uid, col)
+        if res.get("err"):
+            return w_err(res["err"])
+        st, status = res.get("state") or s["state"], res.get("status") or s["status"]
+        return _tower_view(sid, s["bet"], st, status, get_user(uid)["balance_coin"])
+    if action == "cash":
+        res = climb_cash(sid, uid)
+        if res.get("err"):
+            return w_err(res["err"])
+        return _tower_view(sid, s["bet"], res.get("state") or s["state"], "won",
+                           get_user(uid)["balance_coin"])
+    return w_err("Неизвестное действие")
+
+
 def api_web_mines(u, body):
     uid = u["user_id"]
     act = str(body.get("action") or "state")
@@ -9960,6 +10207,8 @@ async def start_web():
     app.router.add_get("/health", health)
     app.router.add_get("/healthz", health)
     app.router.add_get("/nft/{nid}", nft_asset)
+    app.router.add_get("/card/{uid}.png", keeper_card_asset)
+    app.router.add_get("/avatar/{uid}.png", avatar_asset)
     app.router.add_get("/archive/{aid}", archive_asset)
     app.router.add_get("/banner", banner_asset)
     app.router.add_get("/logo", logo_asset)
@@ -9971,7 +10220,7 @@ async def start_web():
     routes = {"upg_coin_nft": api_upg_coin_nft, "upg_coin_coin": api_upg_coin_coin, "upg_modes": api_upg_modes,
               "db_status": api_db_status, "ledger": api_ledger, "market_admin": api_market_admin_create, "market_redo": api_market_redo, "market": api_market_state, "arena_roster": api_arena_roster, "arena_roster_add": api_arena_roster_add, "me": a_me, "arena": a_arena, "arena_join": a_arena_join, "arena_add": a_arena_add, "arena_leave": a_arena_leave,
               "snowman_state": a_snowman_state, "snowman_collect": a_snowman_collect, "snowman_build": a_snowman_build,
-              "web_coin": api_web_coin, "web_dice": api_web_dice, "web_mines": api_web_mines,
+              "web_coin": api_web_coin, "web_dice": api_web_dice, "web_mines": api_web_mines, "web_tower": api_web_tower,
               "card_state": api_card_state, "card_buy": api_card_buy, "card_save": api_card_save,
               "card_color": api_card_buy_color, "market_web": api_market_web, "mafia": api_mafia,
               "card_topup": api_card_topup, "card_withdraw": api_card_withdraw,
@@ -9981,10 +10230,10 @@ async def start_web():
                    "it_task": api_it_task, "nft_state": api_nft_state, "nft_mint": api_nft_mint, "nft_set": api_nft_set,
                    "mining_state": api_mining_state, "mining_buy": api_mining_buy, "mining_collect": api_mining_collect,
                    "archive_state": api_archive_state, "archive_spin": api_archive_spin,
-                   "nft_photo": api_nft_photo, "nft_to_archive": api_nft_to_archive,
+                   "nft_photo": api_nft_photo, "avatar_upload": api_avatar_upload, "nft_to_archive": api_nft_to_archive,
                    "archive_spin_coins": api_archive_spin_coins,
                    "cases_state": api_cases_state, "case_open": api_case_open,
-                   "nft_upgrade": api_nft_upgrade, "admin_nft_create": api_admin_nft_create,
+                   "nft_upgrade": api_nft_upgrade, "admin_nft_create": api_admin_nft_create, "admin_sub": api_admin_sub,
                    "admin_ui": api_admin_ui})
     for name, fn in routes.items():
         app.router.add_post("/api/" + name, api(fn))
@@ -11207,6 +11456,7 @@ async def main():
     ledger_schema()
     pg_bigint_v1()
     card_merge_v1()
+    await ensure_redu_models()
     normalize_balances()
     reset_nft_collection_v8()
     seed_nft_archive()
@@ -11433,8 +11683,29 @@ def win_mult(uid: int) -> float:
     return 1.5 if is_premium(uid) else 1.0
 
 
+SUB_RANKS = {
+    "ultra": {"title": "ULTRA", "emoji": "💠", "bonus": 1.15},
+    "edit": {"title": "EDIT", "emoji": "🎨", "bonus": 1.05},
+    "gold": {"title": "GOLD", "emoji": "👑", "bonus": 1.25},
+    "donate": {"title": "DONATE", "emoji": "💎", "bonus": 1.20},
+    "owner": {"title": "OWNER", "emoji": "♛", "bonus": 1.50},
+}
+
+
+def sub_info(uid: int) -> dict:
+    try:
+        key = str(get_user(uid).get("sub_rank") or "")
+    except Exception:
+        key = ""
+    data = SUB_RANKS.get(key)
+    if not data:
+        return {"key": "", "title": "", "emoji": "", "bonus": 1.0}
+    return {"key": key, **data}
+
+
 def bonus_mult(uid: int) -> int:
-    return 2 if is_premium(uid) else 1
+    base = 2 if is_premium(uid) else 1
+    return max(1.0, float(base) * float(sub_info(uid)["bonus"]))
 
 
 def rank_line(uid: int) -> str:
@@ -11444,6 +11715,9 @@ def rank_line(uid: int) -> str:
         fb = esc(u.get("profile_emoji_fb") or "✨")[:8]
         parts.append(f'<tg-emoji emoji-id="{u["profile_emoji"]}">{fb}</tg-emoji>')
     parts.append(f"<b>{esc(u['rank_title'] or 'Новичок')}</b>")
+    si = sub_info(uid)
+    if si["title"]:
+        parts.append(f"{si['emoji']} <b>{si['title']}</b>")
     parts += [badge(b) for b in profile_badges(uid)]
     return " ".join(parts)
 
@@ -13313,7 +13587,7 @@ def redu_card_png(level: int = 1) -> bytes:
 
 
 # ===================== REDO ART V2: модель, фон, узор, бирка =====================
-REDU_ART_VERSION = 11
+REDU_ART_VERSION = 12
 _REDU_CUT: Optional[Image.Image] = None
 _REDU_LOGO: Optional[Image.Image] = None
 _REDU_FONTS: Dict[Tuple[bool, int], Any] = {}
@@ -13328,6 +13602,65 @@ def _redu_fit_height(im: Image.Image, target: int) -> Image.Image:
     return im.resize((w, target), Image.LANCZOS)
 
 
+async def ensure_redu_models() -> int:
+    """Если папки assets/models нет (например, Render) — качает 96 моделей из Telegram."""
+    dirs = (REDU_MODEL_DIR, REDU_MODEL_CACHE)
+    if any(all((d / f"redu_{i:03d}.png").is_file() for i in range(1, 97)) for d in dirs):
+        return 96
+    if not BOT_TOKEN:
+        return 0
+    try:
+        REDU_MODEL_CACHE.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        log.exception("redu models dir")
+    base = f"https://api.telegram.org/bot{BOT_TOKEN}"
+    timeout = aiohttp.ClientTimeout(total=40)
+    made = 0
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with sess.get(base + "/getStickerSet",
+                                params={"name": "RedoRegular_emoji_by_stickerparsebot"}) as resp:
+                data = await resp.json()
+            stickers = (data.get("result") or {}).get("stickers") or []
+            sem = asyncio.Semaphore(6)
+
+            async def one(idx: int, st: dict):
+                nonlocal made
+                path = REDU_MODEL_CACHE / f"redu_{idx:03d}.png"
+                if path.is_file():
+                    return
+                thumb = st.get("thumbnail") or {}
+                fid = thumb.get("file_id") or st.get("file_id")
+                if not fid:
+                    return
+                async with sem:
+                    try:
+                        async with sess.get(base + "/getFile", params={"file_id": fid}) as r:
+                            info = await r.json()
+                        fp = (info.get("result") or {}).get("file_path")
+                        if not fp:
+                            return
+                        async with sess.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fp}") as r:
+                            raw = await r.read()
+                        im = Image.open(io.BytesIO(raw)).convert("RGBA")
+                        bb = im.getbbox()
+                        if bb:
+                            im = im.crop(bb)
+                        im.thumbnail((256, 256), Image.LANCZOS)
+                        canvas = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+                        canvas.alpha_composite(im, ((256 - im.width) // 2, (256 - im.height) // 2))
+                        canvas.save(path)
+                        made += 1
+                    except Exception:
+                        log.debug("redu model download %s", idx, exc_info=True)
+
+            await asyncio.gather(*(one(i, st) for i, st in enumerate(stickers[:96], 1)))
+        log.info("Модели Redo: скачано %s, всего %s", made, len(list(REDU_MODEL_CACHE.glob("redu_*.png"))))
+    except Exception:
+        log.exception("ensure_redu_models")
+    return made
+
+
 def _redu_model_sticker(model: str) -> Optional[Image.Image]:
     """PNG модели из assets/models/redu_001.png … redu_096.png."""
     m = re.fullmatch(r"Модель\s+(\d{1,3})", str(model or "").strip(), re.I)
@@ -13340,6 +13673,8 @@ def _redu_model_sticker(model: str) -> Optional[Image.Image]:
     if hit is not None:
         return hit
     path = REDU_MODEL_DIR / f"redu_{no:03d}.png"
+    if not path.is_file():
+        path = REDU_MODEL_CACHE / f"redu_{no:03d}.png"
     if not path.is_file():
         return None
     try:
@@ -13709,6 +14044,43 @@ def _redu_sig(n: dict, cutout: bool, prefix: str) -> str:
     return hashlib.md5("|".join(map(str, fields)).encode("utf-8")).hexdigest()[:12]
 
 
+def _redu_white_char() -> Image.Image:
+    char = _redu_cutout().copy()
+    char = _redu_fit_height(char, 500)
+    white = Image.new("RGBA", char.size, (255, 255, 255, 255))
+    white.putalpha(char.getchannel("A"))
+    return Image.blend(char, white, 0.76)
+
+
+def _redu_base_png(n: dict, cutout: bool = False) -> bytes:
+    """Базовая белая Редо: без фона, узора и модели — до улучшения."""
+    char = _redu_white_char()
+    if cutout:
+        char = _redu_fit_height(char, 420)
+        pad = 18
+        im = Image.new("RGBA", (char.width + pad * 2, char.height + pad * 2), (0, 0, 0, 0))
+        im.alpha_composite(char, (pad, pad))
+    else:
+        W, H = 1000, 640
+        im = Image.new("RGBA", (W, H), (247, 247, 250, 255))
+        im = _redu_glow(im, int(W * 0.5), int(H * 0.34), 540, (255, 255, 255), 210)
+        sh = Image.new("RGBA", (W, 180), (0, 0, 0, 0))
+        shd = ImageDraw.Draw(sh)
+        shd.ellipse((W * 0.27, 50, W * 0.73, 145), fill=(120, 120, 135, 55))
+        sh = sh.filter(ImageFilter.GaussianBlur(18))
+        im.alpha_composite(sh, (0, H - 165))
+        im.alpha_composite(char, ((W - char.width) // 2, int(H * 0.92) - char.height))
+        d = ImageDraw.Draw(im, "RGBA")
+        d.text((44, 34), "RUBIN", font=_redu_font(True, 26), fill=(120, 120, 135, 210))
+        d.text((46, 70), "BASE REDO", font=_redu_font(True, 14), fill=(160, 160, 175, 210))
+        no = int(n.get("art_no") or n.get("id") or 0)
+        d.text((W - 150, H - 66), f"№ {no}", font=_redu_font(True, 34), fill=(90, 90, 105, 230))
+        d.text((W - 150, H - 30), "REDO", font=_redu_font(True, 13), fill=(150, 150, 165, 220))
+    out = io.BytesIO()
+    im.save(out, "PNG", optimize=False, compress_level=3)
+    return out.getvalue()
+
+
 def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
     """Генерирует карточку Redo: фон, узор, модель и бирку с номером.
 
@@ -13729,6 +14101,19 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
     path = NFT_DIR / f"redu_{prefix}_{int(n.get('id') or 0)}_{sig}{'_cut' if cutout else ''}.png"
     if path.is_file():
         data = path.read_bytes()
+        _REDU_ART_MEM[key] = data
+        return data
+
+    style0 = str(n.get("art_style") or "")
+    level = int(n.get("level") or 1)
+    is_base = (not style0) and (level <= 1 or (model in ("Стандартный", "") and bg == "Белый"))
+    if is_base:
+        data = _redu_base_png(n, cutout)
+        try:
+            NFT_DIR.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        except Exception:
+            pass
         _REDU_ART_MEM[key] = data
         return data
 
@@ -13810,18 +14195,20 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
 
 def redo_models_v1():
     """Одноразово выдаёт всем старым NFT новую модель, чистый фон, узор и номер."""
-    if kv_get("redo_models:v3"):
+    if kv_get("redo_models:v4"):
         return
     try:
-        rows = q("SELECT id FROM nft_items")
+        rows = q("SELECT id, level FROM nft_items")
         for r in rows:
-            model = random.choice(REDU_MODEL_NAMES)
-            bg = random.choice(PREMIUM_BGS)
-            skin = REDU_SKINS[bg]
-            style = random.choice(skin["patterns"])
+            if int(r.get("level") or 1) <= 1:
+                model, bg, style = "Стандартный", "Белый", ""
+            else:
+                model = random.choice(REDU_MODEL_NAMES)
+                bg = random.choice(PREMIUM_BGS)
+                style = random.choice(REDU_SKINS[bg]["patterns"])
             x("UPDATE nft_items SET model=?, background=?, art_style=?, art_no=?, art_seed=? WHERE id=?",
               (model, bg, style, next_art_no(), random.randint(1, 2_000_000_000), r["id"]))
-        kv_set("redo_models:v3", "1")
+        kv_set("redo_models:v4", "1")
         log.warning("Модели Redo обновлены: %s NFT", len(rows))
     except Exception:
         log.exception("redo_models_v1")
@@ -14265,31 +14652,26 @@ def balance_kb(uid: int) -> InlineKeyboardMarkup:
 
 
 async def send_balance(message: Message, uid: int):
-    url, cap = nft_photo(uid, "balance")
-    public = nft_public_url(url)
+    """Баланс цитатой + превью карты (или закреплённого NFT)."""
     text = balance_text(uid)
     markup = balance_kb(uid)
-    if public:
-        try:
-            await message.reply_photo(photo=public, caption=text[:1024], reply_markup=markup,
-                                      parse_mode=ParseMode.HTML)
-            return
-        except Exception:
-            log.warning("balance photo failed", exc_info=True)
-    await message.reply(text, reply_markup=markup)
+    public = ""
+    if WEBAPP_URL and card_get(uid).get("owned"):
+        bal = int(get_user(uid).get("balance_coin") or 0)
+        public = f"{WEBAPP_URL}/card/{uid}.png?v={bal}"
+    if not public:
+        url, cap = nft_photo(uid, "balance")
+        public = nft_public_url(url)
+    preview = LinkPreviewOptions(url=public, prefer_large_media=True, show_above_text=True) if public else None
+    await message.reply(text, reply_markup=markup, link_preview_options=preview)
 
 
 async def send_profile_photo(message: Message, uid: int):
     url, cap = nft_photo(uid, "profile")
     public = nft_public_url(url)
     text = (f"{E('profile')} <b>Профиль</b>\n{rank_line(uid)}\n{cap}").strip()
-    if public:
-        try:
-            await message.reply_photo(photo=public, caption=text[:1024], parse_mode=ParseMode.HTML)
-            return
-        except Exception:
-            log.warning("profile photo failed", exc_info=True)
-    await message.reply(text)
+    preview = LinkPreviewOptions(url=public, prefer_large_media=True, show_above_text=True) if public else None
+    await message.reply(text, link_preview_options=preview)
 
 
 @dp.callback_query(F.data == "bal:main")
@@ -15145,6 +15527,26 @@ def api_admin_nft_create(u, body):
     return {"ok": True, "msg": f"NFT #{nid} создан", "item": nft_public(n)}
 
 
+def api_admin_sub(u, body):
+    if int(u["user_id"]) != int(OWNER_ID):
+        return w_err("Только владелец может выдавать подписки")
+    try:
+        target = int(body.get("user_id") or 0)
+    except (TypeError, ValueError):
+        return w_err("Неверный ID игрока")
+    rank = str(body.get("rank") or "").strip().lower()
+    if rank and rank not in SUB_RANKS:
+        return w_err("Неизвестная подписка")
+    if rank == "owner" and target != int(OWNER_ID):
+        return w_err("OWNER только у владельца")
+    if not user_exists(target):
+        return w_err("Игрок не найден")
+    update_user(target, sub_rank=rank)
+    info = sub_info(target)
+    return {"ok": True, "msg": f"Подписка: {info['title'] or 'снята'}", "rank": info["key"],
+            "title": info["title"]}
+
+
 def api_admin_ui(u, body):
     uid = u["user_id"]
     if not is_admin(uid):
@@ -15195,6 +15597,30 @@ def api_nft_set(u, body):
     new_value = 0 if current == nid else nid
     update_user(uid, **{col: new_value})
     return {"ok": True, "msg": "Откреплено" if new_value == 0 else "Фото закреплено", "pinned": new_value}
+
+
+def api_avatar_upload(u, body):
+    uid = u["user_id"]
+    raw = str(body.get("image") or "")
+    if not raw.startswith("data:image"):
+        return w_err("Нужно фото")
+    try:
+        data = base64.b64decode(raw.split(",", 1)[1])
+    except Exception:
+        return w_err("Битое изображение")
+    if not data or len(data) > 8 * 1024 * 1024:
+        return w_err("Фото до 8 МБ")
+    try:
+        im = Image.open(io.BytesIO(data)).convert("RGBA")
+        im.thumbnail((512, 512), Image.LANCZOS)
+        NFT_DIR.mkdir(parents=True, exist_ok=True)
+        name = f"avatar_{uid}.png"
+        im.save(NFT_DIR / name, "PNG")
+        update_user(uid, avatar=name)
+        return {"ok": True, "msg": "Аватар обновлён", "avatar_url": f"/avatar/{uid}.png?v={now()}"}
+    except Exception:
+        log.exception("avatar upload")
+        return w_err("Не удалось сохранить аватар")
 
 
 def api_nft_photo(u, body):
@@ -15430,6 +15856,35 @@ async def banner_asset(request: web.Request):
     if BALANCE_BANNER.exists():
         return web.FileResponse(BALANCE_BANNER, headers={"Cache-Control": "public, max-age=86400"})
     raise web.HTTPNotFound()
+
+
+async def avatar_asset(request: web.Request):
+    try:
+        uid = int(str(request.match_info["uid"]).replace(".png", ""))
+    except (TypeError, ValueError):
+        raise web.HTTPNotFound()
+    row = get_user(uid) if user_exists(uid) else None
+    name = str((row or {}).get("avatar") or "")
+    path = NFT_DIR / name
+    if not name or not path.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={"Cache-Control": "public, max-age=3600"})
+
+
+async def keeper_card_asset(request: web.Request):
+    try:
+        uid = int(str(request.match_info["uid"]).replace(".png", ""))
+    except (TypeError, ValueError):
+        raise web.HTTPNotFound()
+    if not user_exists(uid):
+        raise web.HTTPNotFound()
+    try:
+        raw = keeper_card_png(uid)
+    except Exception:
+        log.exception("keeper card png")
+        raise web.HTTPNotFound()
+    return web.Response(body=raw, content_type="image/png",
+                        headers={"Cache-Control": "no-cache"})
 
 
 async def nft_asset(request: web.Request):
