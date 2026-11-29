@@ -2687,6 +2687,9 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
             return await message.reply(box("🔐 <b>ТЕБЯ ПОЗВАЛИ В КОМНАТУ</b>",
                                            f"Код: <code>{code}</code>",
                                            f"Войти: <code>комната войти {code}</code>"))
+    if args == "topup":
+        t, k = topup_view()
+        return await message.reply(t, reply_markup=k)
     if args:
         try_referral(uid, args.replace("ref_", ""))
     t, k = await v_main(uid, message.chat.type == "private")
@@ -3443,42 +3446,48 @@ async def cb_ai_status(cb: CallbackQuery):
 async def inline_checks(query: InlineQuery):
     raw = (query.query or "").strip()
     low = raw.lower()
-    if raw.isdigit():
-        raw, low = "чек " + raw, "чек"
     uid = query.from_user.id
     u = get_user(uid)
     results = []
     if low.startswith(("чек", "check")):
-        parts = raw.split(maxsplit=3)
-        amount = parse_amount(parts[1], u["balance_coin"]) if len(parts) > 1 else 0
+        body = raw.split(maxsplit=1)[1].strip() if len(raw.split(maxsplit=1)) > 1 else ""
+        bits = body.split(maxsplit=2) if body else []
+        amount = parse_amount(bits[0], u["balance_coin"]) if bits else 0
         act = 1
-        rest = parts[2:]
-        if rest and rest[0].strip().isdigit():
-            act = max(1, min(int(rest[0].strip()), 100000))
-            rest = rest[1:]
-        note = (" ".join(rest).strip() if rest else "")[:180]
+        note = ""
+        if len(bits) > 1:
+            if bits[1].strip().isdigit():
+                act = max(1, min(int(bits[1].strip()), 1000))
+                note = bits[2].strip() if len(bits) > 2 else ""
+            else:
+                note = " ".join(bits[1:]).strip()
+        note = note[:180]
+        total = amount * act
         tok = gen_code(6)
         kv_set("inl:" + tok, note + "\x1f" + str(act))
         if amount > 0:
             results.append(InlineQueryResultArticle(
-                id=f"check:{amount}",
-                title=f"Чек на {fmt(amount)} RCOIN" + (f" · {act} акт." if act > 1 else "") + (" · с текстом" if note else ""),
-                description=(note or f"Создать чек на {fmt(amount)} RCOIN") + f" · {act} активаций · баланс {fmt(u['balance_coin'])}",
+                id=f"check:{amount}:{act}",
+                title=f"Чек {fmt(amount)} × {act} = {fmt(total)} RCOIN" + (" · с текстом" if note else ""),
+                description=(f"{fmt(total)} RCOIN спишется сразу · " if total <= int(u["balance_coin"]) else
+                             f"Не хватает {fmt(total - int(u['balance_coin']))} · ") + f"баланс {fmt(u['balance_coin'])}",
                 input_message_content=InputTextMessageContent(
                     message_text=f"{E('check')} <b>Чек на {fmt(amount)} RCOIN</b>\n"
-                                 + (f"{esc(note)}\n" if note else "")
+                                 + (f"Активаций: <b>{act}</b> · всего {fmt(total)} RCOIN\n" if act > 1 else "")
+                                 + (f"📝 {esc(note)}\n" if note else "")
                                  + "Нажми кнопку, чтобы создать чек.",
                     parse_mode=ParseMode.HTML),
-                reply_markup=kb([btn(f"Создать чек · {fmt(amount)}", f"ck:inl:{amount}:{act}:{tok}",
+                reply_markup=kb([btn(f"Создать чек · {fmt(total)}", f"ck:inl:{amount}:{act}:{tok}",
                                      icon="check", style="success")]),
             ))
         else:
             results.append(InlineQueryResultArticle(
                 id="check-hint",
-                title="Чек: укажи сумму",
-                description="Например: чек 1000",
+                title="Создать чек",
+                description="чек 1000 — сумма · чек 1000 5 — 5 активаций · чек 1000 5 привет — описание",
                 input_message_content=InputTextMessageContent(
-                    message_text="Напиши в инлайн-режиме: <code>чек 1000</code>",
+                    message_text="Чек: <code>чек СУММА АКТИВАЦИИ ОПИСАНИЕ</code>\n"
+                                 "Например: <code>чек 1000 5 привет</code>",
                     parse_mode=ParseMode.HTML),
             ))
     elif low.startswith((".ai ", ".r ", "аи ")):
@@ -3500,18 +3509,18 @@ async def inline_checks(query: InlineQuery):
             lines.append(f"{i}. {esc(str(name))} — <b>{fmt(r['balance_coin'])}</b> RCOIN")
         text = "\n".join(lines) if rows else "Пока нет игроков."
         results.append(InlineQueryResultArticle(
+            id="check-empty",
+            title="Создать чек",
+            description="чек 1000 5 — сумма, активации и описание",
+            input_message_content=InputTextMessageContent(
+                message_text="Чек в инлайне: <code>чек СУММА АКТИВАЦИИ ОПИСАНИЕ</code>",
+                parse_mode=ParseMode.HTML),
+        ))
+        results.append(InlineQueryResultArticle(
             id="top",
             title="Топ RCOIN",
             description="Топ-10 игроков по балансу",
             input_message_content=InputTextMessageContent(message_text=text, parse_mode=ParseMode.HTML),
-        ))
-        results.append(InlineQueryResultArticle(
-            id="check-help",
-            title="Создать чек",
-            description="Напиши: чек 1000 5 описание",
-            input_message_content=InputTextMessageContent(
-                message_text="💰 <b>Чек RCOIN</b>\nВ инлайн-режиме: <code>чек 1000 5 описание</code>",
-                parse_mode=ParseMode.HTML),
         ))
     await query.answer(results[:20], cache_time=0, is_personal=True)
 
@@ -3540,13 +3549,14 @@ async def cb_checks(cb: CallbackQuery, state: FSMContext):
             return await ans(cb, "Неверная сумма", True)
         if amount <= 0:
             return await ans(cb, "Неверная сумма", True)
-        if not spend(uid, amount):
-            return await ans(cb, "Недостаточно RCOIN", True)
+        total = amount * act
+        if not spend(uid, total):
+            return await ans(cb, f"Нужно {fmt(total)} RCOIN", True)
         cid = gen_code()
         x("INSERT INTO checks(check_id,owner_id,amount,max_activations,description,created_at) VALUES(?,?,?,?,?,?)",
           (cid, uid, amount, act, (note or "Инлайн-чек")[:200], now()))
-        text = box(f"{E('check')} <b>Чек создан!</b>", f"💰 {fmt(amount)} RCOIN",
-                   ("Сообщение: " + esc(note)) if note else "Отправь ссылку тому, кому хочешь передать чек.")
+        text = box(f"{E('check')} <b>Чек создан!</b>", f"💰 {fmt(amount)} × {act} = {fmt(total)} RCOIN",
+                   ("Описание: " + esc(note)) if note else "Отправь ссылку тому, кому хочешь передать чек.")
         markup = kb([btn(f"Забрать {fmt(amount)}", url=deeplink("check_" + cid), icon="check")])
         if getattr(cb, "inline_message_id", None):
             try:
@@ -4209,7 +4219,7 @@ REDU_SKINS = {
                   "patterns": ["gamepad", "flames", "rays"]},
     "Неон": {"base": (0, 220, 160), "light": (180, 255, 230), "ink": (0, 32, 26),
              "patterns": ["gamepad", "arrows", "waves"]},
-    "Золотой": {"base": (255, 196, 0), "light": (255, 246, 170), "ink": (42, 30, 0),
+    "Золотой": {"base": (212, 175, 55), "light": (255, 240, 175), "ink": (38, 28, 0),
                 "patterns": ["dice", "stars", "rays"]},
     "Сакура": {"base": (244, 114, 182), "light": (255, 205, 230), "ink": (46, 8, 28),
                "patterns": ["sakura", "hearts", "bokeh"]},
@@ -6014,23 +6024,26 @@ ADMIN_ACTIONS = {
 }
 
 
-def admin_kb() -> InlineKeyboardMarkup:
+def admin_kb(uid: int = 0) -> InlineKeyboardMarkup:
     a = lambda k: btn(ADMIN_ACTIONS[k][0], f"adm:{k}")
-    return kb([a("ban"), a("mute")], [a("unban")],
-              [a("give_coin"), a("give_rbp")], [a("give_stars")],
-              [a("take_coin"), a("take_rbp")], [a("take_stars")],
-              [a("reset_coin"), a("reset_bank")], [a("reset_rbp"), a("reset_all")],
-              [a("rank_scammer"), a("rank_admin")], [a("rank_donater"), a("rank_official")],
-              [a("rank_custom"), a("rank_owner")],
-              [btn("🎖 Выдать себе", "adm:self", icon="admin"), btn("🛡 Галочки игроку", "adm:badges", "check")],
-              [a("rank_clear"), a("treasury")],
-              [btn("📊 Статистика", "adm:stats"), btn("👥 Игроки", "adm:users")],
-              [a("mailing"), btn("💾 Выгрузка БД", "adm:export")],
-              [a("info"), a("history")],
-              [a("nft_self"), a("nft_create")], [a("gift_gen"), a("gift_give")],
-              [btn("📦 Список подарков", "adm:gift_list")],
-              [btn("🤖 Нейросеть", "adm:ai")],
-              [btn("📢 Бегущая строка", "adm:ticker"), btn("🏛 Архив NFT", "arx:view")])
+    rows = [[a("ban"), a("mute")], [a("unban")],
+            [a("give_coin"), a("give_rbp")], [a("give_stars")],
+            [a("take_coin"), a("take_rbp")], [a("take_stars")],
+            [a("reset_coin"), a("reset_bank")], [a("reset_rbp"), a("reset_all")],
+            [a("rank_scammer"), a("rank_admin")], [a("rank_donater"), a("rank_official")],
+            [a("rank_custom"), a("rank_owner")],
+            [btn("🎖 Выдать себе", "adm:self", icon="admin"), btn("🛡 Галочки игроку", "adm:badges", "check")],
+            [a("rank_clear"), a("treasury")],
+            [btn("📊 Статистика", "adm:stats"), btn("👥 Игроки", "adm:users")],
+            [a("mailing"), btn("💾 Выгрузка БД", "adm:export")],
+            [a("info"), a("history")],
+            [a("gift_gen"), a("gift_give")],
+            [btn("📦 Список подарков", "adm:gift_list")],
+            [btn("🤖 Нейросеть", "adm:ai")],
+            [btn("📢 Бегущая строка", "adm:ticker"), btn("🏛 Архив NFT", "arx:view")]]
+    if int(uid) == int(OWNER_ID):
+        rows.insert(-3, [a("nft_self"), a("nft_create")])  # создание NFT — только владелец
+    return kb(*rows)
 
 
 @dp.message(P("адм1308", "admin", "админ"))
@@ -6038,7 +6051,8 @@ async def cmd_admin(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return await message.reply("❌ У вас нет прав администратора.")
     await state.clear()
-    await message.reply(f"{E('admin')} <b>АДМИН-ПАНЕЛЬ</b>\n\nВыберите действие:", reply_markup=admin_kb())
+    await message.reply(f"{E('admin')} <b>АДМИН-ПАНЕЛЬ</b>\n\nВыберите действие:",
+                        reply_markup=admin_kb(message.from_user.id))
 
 
 @dp.message(StateFilter("adm_ticker"))
@@ -6053,7 +6067,7 @@ async def adm_ticker_set(message: Message, state: FSMContext):
     kv_set(UI_TICKER_KEY, text[:300])
     log.info("ticker обновлён админом %s", message.from_user.id)
     await message.reply(f"✅ Бегущая строка обновлена:\n<code>{esc(text[:300])}</code>",
-                        reply_markup=admin_kb())
+                        reply_markup=admin_kb(message.from_user.id))
 
 
 @dp.message(Command("ticker"))
@@ -6262,7 +6276,7 @@ async def cb_admin(cb: CallbackQuery, state: FSMContext):
     if action == "badges" or action.startswith("bg"):
         return await cb_adm_badges(cb, state)
     if action == "menu":
-        await safe_edit(cb, f"{E('admin')} <b>АДМИН-ПАНЕЛЬ</b>\n\nВыберите действие:", admin_kb())
+        await safe_edit(cb, f"{E('admin')} <b>АДМИН-ПАНЕЛЬ</b>\n\nВыберите действие:", admin_kb(cb.from_user.id))
         return await ans(cb)
     if action == "self":
         t, k = admin_self_view(cb.from_user.id)
@@ -6306,6 +6320,8 @@ async def cb_admin(cb: CallbackQuery, state: FSMContext):
         rows = q("SELECT code,rarity,owner_id,used FROM gifts ORDER BY id DESC LIMIT 15")
         await cb.message.answer("🎁 <b>Подарки (последние 15)</b>\n" + ("\n".join(f"<code>{r['code']}</code> {RARITY_EMOJI.get(r['rarity'], '')} — {'открыт' if r['used'] else ('у ' + str(r['owner_id']) if r['owner_id'] else 'в запасе')}" for r in rows) or "пусто"))
         return await ans(cb)
+    if action in ("nft_create", "nft_self") and cb.from_user.id != OWNER_ID:
+        return await ans(cb, "Создание NFT — только для владельца", True)
     if action not in ADMIN_ACTIONS:
         return await ans(cb, "Неизвестное действие", True)
     title, need_t, prompts = ADMIN_ACTIONS[action]
@@ -6573,6 +6589,29 @@ async def cmd_forcecheck(message: Message, command: CommandObject):
         return await message.reply("Использование: /forcecheck fri | sat  (тест авто-чека пятницы/субботы)")
     ok = await distribute_check(kind)
     await message.reply("✅ Выдано." if ok else "❌ Не выдано (нет игроков или мало в казне).")
+
+
+@dp.message(Command("sub"))
+async def cmd_sub(message: Message, command: CommandObject):
+    """Владелец выдаёт/снимает подписки: /sub ID ultra|edit|gold|donate (пусто — снять)."""
+    if message.from_user.id != OWNER_ID:
+        return await message.reply("⛔ Только владелец.")
+    raw = (command.args or "").split()
+    if not raw:
+        lines = "\n".join(f"/sub ID {k} — {v['title']} (бонус ×{v['bonus']})"
+                          for k, v in SUB_RANKS.items() if k != "owner")
+        return await message.reply(f"Подписки:\n{lines}\n/sub ID — снять подписку")
+    target = find_user(raw[0])
+    if not target:
+        return await message.reply("Игрок не найден.")
+    rank = raw[1].lower() if len(raw) > 1 else ""
+    if rank and rank not in SUB_RANKS:
+        return await message.reply("Неизвестная подписка.")
+    if rank == "owner" and int(target["user_id"]) != int(OWNER_ID):
+        return await message.reply("OWNER — только у владельца.")
+    update_user(int(target["user_id"]), sub_rank=rank)
+    info = sub_info(int(target["user_id"]))
+    await message.reply(f"Подписка: <b>{info['title'] or 'снята'}</b> · {uname(target, False)}")
 
 
 @dp.message(Command("grantadmin"))
@@ -6975,6 +7014,7 @@ def a_me(u, body):
             "premium": is_premium(uid),
             "is_admin": is_admin(uid),
             "is_owner": int(uid) == int(OWNER_ID),
+            "bot": BOT_USERNAME,
             "ticker": ui_ticker(),
             "theme": ui_theme(),
             "badges": [{"key": b, "role": BADGES[b]["role"], "title": BADGES[b]["title"],
@@ -8213,6 +8253,10 @@ function go(p){
   if(p==='tower') towerRender();
   if(p==='profile') cardLoad();
 }
+function cardTopup(){
+  var u = (ME&&ME.bot) ? ('https://t.me/'+ME.bot+'?start=topup') : '';
+  try { if(u) tg.openTelegramLink(u); else toast('Открой бота и напиши «донат»'); } catch(e){ toast('Открой бота и напиши «донат»'); }
+}
 function keeperTop(add){
   var el=document.getElementById('kpAmt');
   var amt=el?parseInt(el.value,10):0;
@@ -8294,6 +8338,31 @@ function cardBuy(){
   });
 }
 function cardColor(c){ if(!CARD) return; CARD.color=c; cardRender(); cardSave(); }
+var SKIN_CSS={
+  'gamepad':'repeating-linear-gradient(45deg, rgba(255,255,255,.07) 0 7px, transparent 7px 18px)',
+  'snake':'repeating-radial-gradient(circle at 30% 40%, rgba(255,255,255,.10) 0 9px, transparent 9px 26px)',
+  'dice':'radial-gradient(circle at 12px 12px, rgba(255,255,255,.16) 3px, transparent 4px) 0 0/40px 40px',
+  'hearts':'radial-gradient(circle at 10px 10px, rgba(255,255,255,.14) 4px, transparent 5px) 0 0/46px 46px',
+  'arrows':'repeating-linear-gradient(135deg, rgba(255,255,255,.09) 0 3px, transparent 3px 16px)',
+  'snow':'radial-gradient(circle at 8px 8px, rgba(255,255,255,.18) 2px, transparent 3px) 0 0/32px 32px',
+  'flames':'repeating-linear-gradient(90deg, rgba(255,140,60,.16) 0 6px, transparent 6px 20px)',
+  'sakura':'radial-gradient(circle at 14px 14px, rgba(255,180,220,.20) 5px, transparent 6px) 0 0/52px 52px',
+  'planet':'repeating-radial-gradient(circle at 70% 20%, rgba(180,150,255,.14) 0 12px, transparent 12px 40px)',
+  'hex':'repeating-linear-gradient(60deg, rgba(255,255,255,.07) 0 2px, transparent 2px 22px)',
+  'stars':'radial-gradient(circle at 6px 6px, rgba(255,255,255,.30) 1.5px, transparent 2px) 0 0/26px 26px',
+  'grid':'repeating-linear-gradient(0deg, rgba(255,255,255,.07) 0 1px, transparent 1px 34px), repeating-linear-gradient(90deg, rgba(255,255,255,.07) 0 1px, transparent 1px 34px)',
+  'waves':'repeating-radial-gradient(circle at 50% 0, rgba(255,255,255,.08) 0 18px, transparent 18px 38px)',
+  'bokeh':'radial-gradient(circle at 40% 30%, rgba(255,255,255,.16) 10px, transparent 11px) 0 0/90px 90px',
+  'rays':'repeating-conic-gradient(from 0deg at 50% 0%, rgba(255,255,255,.09) 0 4deg, transparent 4deg 18deg)'
+};
+function skinCss(k){ return SKIN_CSS[k]||''; }
+function cardSkin(k){
+  if(!CARD) return;
+  api('card_skin',{skin:k}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    CARD=j; cardRender(); toast('Скин применён');
+  });
+}
 function cardSave(){
   if(!CARD || !CARD.owned) return;
   api('card_save', {color:CARD.color, nfts:(CARD.nfts||[]).map(function(n){ return {id:n.id, x:n.x, y:n.y}; })})
@@ -8316,32 +8385,36 @@ function cardRender(){
   var all=CARD.all_colors||[];
   var prices=CARD.color_prices||{};
   var names=CARD.color_names||{};
-  var cssMap=CARD.skin_css||{};
-  var skinCss=cssMap[CARD.color]||'';
+  var skinKeys=CARD.all_skins||[''];
+  var skinNames=CARD.skin_names||{}, skinPrices=CARD.skin_prices||{}, mine=CARD.skins||[''];
+  var skinChips=skinKeys.map(function(k){
+    var has=mine.indexOf(k)>=0;
+    var label=(skinNames[k]||k||'Без узора');
+    var tip=has?label:(label+' · '+fmt(skinPrices[k]||0)+' RCOIN');
+    return '<button class="mini" title="'+safe(tip)+'" style="margin:3px 4px 0 0'+(CARD.skin===k?';outline:2px solid #7c5cff':'')+'" onclick="cardSkin(\''+k+'\')">'+(has?'':'🔒 ')+safe(label)+'</button>';
+  }).join('');
   var dots=all.map(function(c){
     var has=owned.indexOf(c)>=0;
     var nm=names[c]||c;
     var pr=prices[c]||0;
     var tip=has?(nm):(nm+' · '+fmt(pr)+' RCOIN');
-    var bg=cssMap[c]||c;
-    return '<button class="bcDot'+(has?'':' lock')+'" title="'+safe(tip)+'" style="background:'+bg+'" onclick="'+(has?("cardColor('"+c+"')"):("cardBuyColor('"+c+"')"))+'"></button>';
+    return '<button class="bcDot'+(has?'':' lock')+'" title="'+safe(tip)+'" style="background:'+c+'" onclick="'+(has?("cardColor('"+c+"')"):("cardBuyColor('"+c+"')"))+'"></button>';
   }).join('');
   box.innerHTML='<div class="cardHead"><b>Rubin Keeper</b>'
     +'<button class="mini" onclick="cardAdd()">+ NFT</button></div>'
-    +'<div class="bcard" id="bcard" style="--cc:'+CARD.color+(skinCss?';background:'+skinCss:'')+'">'
+    +'<div class="bcard" id="bcard" style="--cc:'+CARD.color+';background-image:'+skinCss(CARD.skin)+'">'
     +'<div class="bcTop"><svg class="i sm"><use href="#i-diamond"/></svg><b>'+(ME?fmt(ME.balance):'0')+'</b><span>RCOIN</span></div>'
     +'<div class="bcChip"></div>'
     +'<div class="bcName">'+((ME&&ME.name)||'Игрок')+'</div>'
     +'<div class="bcNum" id="bcNum"></div>'+stickers+'</div>'
     +'<div class="bcColors">'+dots+'</div>'
-    +'<p class="tiny">Скин: <b>'+(names[CARD.color]||'Синий')+'</b> · нажми на замок, чтобы купить</p>';
+    +'<p class="tiny">Скин: <b>'+safe(skinNames[CARD.skin]||'Без узора')+'</b> · цвет: <b>'+(names[CARD.color]||'Синий')+'</b> · нажми на замок, чтобы купить</p>'
+    +'<div style="margin-top:6px">'+skinChips+'</div>';
   var kb=document.getElementById('keeperBox');
   if(kb){
     kb.innerHTML='<div class="cardHead"><b>Баланс карты</b><span class="chip ok">'+fmt(CARD.keeper||0)+' RCOIN</span></div>'
-      +'<div class="betrow"><input id="kpAmt" type="number" inputmode="numeric" min="1" step="1000" placeholder="Сумма">'
-      +'<button class="mini" onclick="keeperTop(1)">Пополнить</button>'
-      +'<button class="mini" onclick="keeperTop(0)">В банк</button></div>'
-      +'<p class="tiny">В банке: '+fmt(CARD.bank||0)+' · в архиве: '+fmt(CARD.archive||0)+'. Карта и баланс — один счёт.</p>';
+      +'<div class="rowz" style="margin-top:8px"><button class="btn green" onclick="cardTopup()">Пополнить карту</button></div>'
+      +'<p class="tiny">Карта привязана к основному балансу. «С баланса» и «С карты» — это один и тот же счёт, два способа оплаты.</p>';
   }
   cardBind();
   cardNumAnim(document.getElementById('bcNum'), CARD.uid||0);
@@ -8566,10 +8639,10 @@ function boot(){
     var src = j.avatar_url || j.nft_profile_url || j.photo_url || '';
     ['avaBox','pAva'].forEach(function(id){ var el=$(id);
       if(src){ el.innerHTML='<img src="'+safe(src)+'" alt="">'; } else el.textContent=(nm||'?').slice(0,1).toUpperCase(); });
-    var mb=$('mintBtn'); if(mb) mb.classList.toggle('hide', !j.is_owner);
-    if(j.is_admin){ var b=$('adminCreateBtn'); if(b) b.classList.toggle('hide', !j.is_owner);
-      var ap=$('adminPanel'); if(ap) ap.classList.remove('hide');
+    if(j.is_admin){ var ap=$('adminPanel'); if(ap) ap.classList.remove('hide');
       var at=$('admTicker'); if(at) at.value=j.ticker||''; }
+    if(j.is_owner){ var b=$('adminCreateBtn'); if(b) b.classList.remove('hide');
+      var mb=$('mintBtn'); if(mb) mb.classList.remove('hide'); }
     loadCases();
   });
 }
@@ -8674,8 +8747,7 @@ function upgradeNft(id){
       +'<img class="fullimg" src="'+safe(it.url)+'" alt="" style="margin:10px 0">'
       +'<h3>'+safe(it.name)+' <span class="chip">#'+it.id+'</span></h3>'
       +'<p class="sub" style="margin-top:5px">'+safe(it.rarity)+' · '+safe(it.model)+' · '+safe(it.background)+' · № '+it.art_no+' · уровень '+it.level+'</p>'
-      +'<div class="rowz" style="margin-top:12px"><button class="btn green" onclick="upgradeNft('+it.id+')">Ещё раз</button>'
-      +'<button class="btn ghost" onclick="closeModal()">Готово</button></div></div>');
+      +'<button class="btn" style="margin-top:12px" onclick="closeModal()">Готово</button></div>');
     haptic(); confetti(90); toast('Редкость: '+it.rarity);
   });
 }
@@ -8683,13 +8755,18 @@ function pinNft(id,target){ api('nft_set',{id:id,target:target}).then(function(j
 function archiveNft(id){ api('nft_to_archive',{id:id}).then(function(j){ if(!j.ok) return toast(j.err||'Ошибка'); toast('NFT в архиве'); closeModal(); NFTS=[]; loadNfts(); }); }
 
 /* ============ админ ============ */
+function modelOptions(){
+  var h='<option value="">Случайная</option><option>Стандартный</option>';
+  for(var i=1;i<=96;i++){ var n='Модель '+(i<10?('0'+i):(''+i)); h+='<option>'+n+'</option>'; }
+  return h;
+}
 function openAdminCreate(){
   showSheet('<div><div class="shead"><h3>Кастомный NFT</h3><button class="xb" onclick="closeModal()">'+icon('x','sm')+'</button></div>'
     +'<label>Название</label><input id="acName" type="text" maxlength="30" placeholder="Капибара босс">'
     +'<label>Личный номер (0 — выдаст автоматически)</label><input id="acNum" type="number" min="0" value="0" inputmode="numeric">'
     +'<label>Номер на бирке (0 — как ID)</label><input id="acArtNo" type="number" min="0" value="0" inputmode="numeric">'
     +'<label>Редкость</label><select id="acRar"><option value="none">Без редкости (откроется после улучшения)</option><option value="rare">Редкий</option><option value="epic">Эпический</option></select>'
-    +'<label>Модель</label><input id="acModel" type="text" placeholder="Модель 01–96 (пусто — случайная)">'
+    +'<label>Модель</label><select id="acModel">'+modelOptions()+'</select>'
     +'<label>Фон</label><select id="acBg"><option value="">Случайный</option><option>Жёлтый</option><option>Синий</option><option>Голубой</option><option>Красный</option><option>Рубиновый</option><option>Зелёный</option><option>Изумруд</option><option>Фиолетовый</option><option>Розовый</option><option>Оранжевый</option><option>Неон</option><option>Золотой</option><option>Сакура</option><option>Космос</option><option>Монохром</option><option>Чёрный</option><option>Белый</option><option>Платина</option></select>'
     +'<label>Узор</label><select id="acStyle"><option value="">Случайный</option><option>gamepad</option><option>snake</option><option>dice</option><option>hearts</option><option>arrows</option><option>snow</option><option>flames</option><option>sakura</option><option>planet</option><option>hex</option><option>stars</option><option>grid</option><option>waves</option><option>bokeh</option><option>rays</option></select>' 
     +'<label>Своё фото (необязательно)</label><input id="acFile" type="file" accept="image/*">'
@@ -9246,7 +9323,8 @@ var GAME_ICONS = {
   mine:'<circle cx="12" cy="13" r="6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 3v4M6 6l2.4 2.4M18 6l-2.4 2.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
   crash:'<path d="M6 20 20 6M14 6h6v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
   mafia:'<path d="M3 12s3.5-5 9-5 9 5 9 5-3.5 5-9 5-9-5-9-5Z" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/>',
-  bunker:'<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/>'
+  bunker:'<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/>',
+  tower:'<path d="M6 20V9l6-5 6 5v11H6Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 20v-5h4v5" fill="none" stroke="currentColor" stroke-width="1.6"/>'
 };
 function gIcon(k){
   var d = GAME_ICONS[k] || GAME_ICONS.coin;
@@ -9258,6 +9336,7 @@ var WEB_GAMES = [
   {id:'coin', name:'Монетка', icon:'coin', desc:'Орёл или решка на баланс', grad:'linear-gradient(140deg,#2b1846,#7a3cff)'},
   {id:'dice', name:'Кубик', icon:'dice', desc:'Бросок с выплатой ×6', grad:'linear-gradient(140deg,#122030,#2a8fff)'},
   {id:'mines', name:'Мины', icon:'mine', desc:'Открывай клетки, забирай ставку', grad:'linear-gradient(140deg,#1d1020,#ff3d8b)'},
+  {id:'tower', name:'Башня', icon:'tower', desc:'9 этажей, мины и множитель', grad:'linear-gradient(140deg,#101a2e,#7c5cff)'},
   {id:'wheel', name:'Рулетка', icon:'crash', desc:'×2, ×4 и ×8 из пула', grad:'linear-gradient(140deg,#0d1418,#22d3a6)'},
   {id:'mafia', name:'Мафия', icon:'mafia', desc:'Роли в личку, ночь и город', grad:'linear-gradient(140deg,#141018,#c026d3)'},
   {id:'bunker', name:'Бункер', icon:'bunker', desc:'Катастрофа и 5 мест', grad:'linear-gradient(140deg,#15120c,#eab308)'}
@@ -9342,6 +9421,7 @@ function wgRes(html, win){
   if(win) confetti(30);
 }
 function openGame(id){
+  if(id==='tower'){ go('tower'); towerRender(); return; }
   if(id==='bunker'){ wgBunker(); return; }
   if(id==='mafia'){ mfOpen(); return; }
   haptic();
@@ -9767,29 +9847,24 @@ def api_mafia(u, body):
 CARD_PRICE_COINS = 1_500_000_000
 CARD_PRICE_STARS = 150
 CARD_COLORS = ["#3b82f6", "#7c5cff", "#0f172a", "#ff5470", "#22d3a6", "#f5b301",
-               "#000000", "#0b0b10", "#1f1f27", "#e5e7eb",
-               "#141416", "#e11d48", "#d4af37", "#22d3ee", "#7c3aed", "#f472b6"]
+               "#000000", "#0b0b10", "#1f1f27", "#e5e7eb"]
 CARD_COLOR_NAMES = {"#3b82f6": "Синий", "#7c5cff": "Фиолет", "#0f172a": "Обсидиан",
                     "#ff5470": "Рубин", "#22d3a6": "Изумруд", "#f5b301": "Золото",
                     "#000000": "Блек", "#0b0b10": "Чёрный", "#1f1f27": "Графит",
-                    "#e5e7eb": "Платина", "#141416": "Карбон", "#e11d48": "Рубин Люкс",
-                    "#d4af37": "Золото 24К", "#22d3ee": "Неон", "#7c3aed": "Галактика",
-                    "#f472b6": "Сакура"}
+                    "#e5e7eb": "Платина"}
 CARD_COLOR_PRICES = {"#3b82f6": 0, "#7c5cff": 400_000_000, "#0f172a": 700_000_000,
                      "#ff5470": 300_000_000, "#22d3a6": 300_000_000, "#f5b301": 900_000_000,
                      "#000000": 1_200_000_000, "#0b0b10": 900_000_000,
-                     "#1f1f27": 500_000_000, "#e5e7eb": 1_500_000_000,
-                     "#141416": 650_000_000, "#e11d48": 1_800_000_000,
-                     "#d4af37": 2_500_000_000, "#22d3ee": 1_600_000_000,
-                     "#7c3aed": 2_200_000_000, "#f472b6": 1_400_000_000}
-CARD_SKIN_CSS = {
-    "#141416": "repeating-linear-gradient(135deg,#17171a 0 9px,#25252b 9px 18px)",
-    "#e11d48": "radial-gradient(circle at 18% 10%,#ff9aae,#e11d48 42%,#4c0617 100%)",
-    "#d4af37": "linear-gradient(135deg,#fff4b8,#d4af37 42%,#6f5106 100%)",
-    "#22d3ee": "radial-gradient(circle at 82% 0%,#b5f7ff,#22d3ee 34%,#05313d 100%)",
-    "#7c3aed": "radial-gradient(circle at 72% 16%,#d8ccff,#7c3aed 38%,#140428 100%)",
-    "#f472b6": "linear-gradient(135deg,#ffe4f1,#f472b6 44%,#7a143c 100%)",
-}
+                     "#1f1f27": 500_000_000, "#e5e7eb": 1_500_000_000}
+# Скины карты: узор поверх цвета. "" — без узора (бесплатно).
+CARD_SKINS = {"": ("Без узора", 0), "gamepad": ("Геймпад", 200_000_000),
+              "snake": ("Змейка", 200_000_000), "dice": ("Кости", 200_000_000),
+              "hearts": ("Сердца", 200_000_000), "arrows": ("Стрелки", 200_000_000),
+              "snow": ("Снег", 200_000_000), "flames": ("Пламя", 200_000_000),
+              "sakura": ("Сакура", 200_000_000), "planet": ("Планеты", 200_000_000),
+              "hex": ("Гексы", 200_000_000), "stars": ("Звёзды", 200_000_000),
+              "grid": ("Сетка", 200_000_000), "waves": ("Волны", 200_000_000),
+              "bokeh": ("Боке", 200_000_000), "rays": ("Лучи", 200_000_000)}
 
 
 def card_key(uid: int) -> str:
@@ -9807,6 +9882,8 @@ def card_get(uid: int) -> dict:
     d.setdefault("colors", [CARD_COLORS[0]])
     d.setdefault("linked", True)
     d.setdefault("nfts", [])
+    d.setdefault("skin", "")
+    d.setdefault("skins", [""])
     return d
 
 
@@ -9844,40 +9921,6 @@ def card_keeper_take(uid: int, amount: int) -> bool:
     return spend(uid, int(amount))
 
 
-def card_merge_v1() -> int:
-    """Одноразово переносит старый отдельный баланс карты в основной."""
-    if kv_get("cardmerge:v1") == "1":
-        return 0
-    moved = 0
-    try:
-        rows = q("SELECT key,value FROM kv WHERE key LIKE 'card:%'")
-    except Exception:
-        log.exception("card_merge_v1")
-        return 0
-    for r in rows:
-        try:
-            d = json.loads(r["value"] or "{}")
-            keeper = int(d.get("keeper") or 0)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            continue
-        if keeper <= 0:
-            continue
-        try:
-            uid = int(str(r["key"]).split(":", 1)[1])
-        except (IndexError, ValueError):
-            continue
-        add_coin(uid, keeper)
-        d.pop("keeper", None)
-        kv_set(r["key"], json.dumps(d))
-        moved += keeper
-    kv_set("cardmerge:v1", "1")
-    if moved:
-        log.info("card_merge_v1: перенесено %s RCOIN", moved)
-    return moved
-
-
-
-
 def card_buy_coins(uid: int) -> dict:
     d = card_get(uid)
     if d["owned"]:
@@ -9891,14 +9934,14 @@ def card_buy_coins(uid: int) -> dict:
 
 def api_card_state(u, body):
     d = card_get(u["user_id"])
-    uu = get_user(u["user_id"])
     d.update({"ok": True, "keeper": card_keeper(u["user_id"]), "linked": True,
-              "balance": uu["balance_coin"],
-              "bank": int(uu.get("bank_balance") or 0), "archive": int(uu.get("archive_coin") or 0),
               "price_coins": CARD_PRICE_COINS, "price_stars": CARD_PRICE_STARS,
               "all_colors": CARD_COLORS, "color_prices": CARD_COLOR_PRICES,
-              "color_names": CARD_COLOR_NAMES, "skin_css": CARD_SKIN_CSS,
-              "uid": u["user_id"]})
+              "color_names": CARD_COLOR_NAMES, "uid": u["user_id"],
+              "skin": d.get("skin") or "", "skins": d.get("skins") or [""],
+              "all_skins": list(CARD_SKINS.keys()),
+              "skin_names": {k: v[0] for k, v in CARD_SKINS.items()},
+              "skin_prices": {k: v[1] for k, v in CARD_SKINS.items()}})
     return d
 
 
@@ -9934,6 +9977,28 @@ def api_card_buy_color(u, body):
     return {"ok": True, "card": d}
 
 
+def api_card_buy_skin(u, body):
+    uid = u["user_id"]
+    d = card_get(uid)
+    if not d.get("owned"):
+        return w_err("Сначала купи карту")
+    skin = str(body.get("skin") or "")
+    if skin not in CARD_SKINS:
+        return w_err("Такого скина нет")
+    if skin in (d.get("skins") or [""]):
+        d["skin"] = skin
+    else:
+        price = CARD_SKINS[skin][1]
+        if price and not spend(uid, price):
+            return w_err(f"Нужно {fmt(price)} RCOIN")
+        d["skins"] = sorted(set(list(d.get("skins") or [""]) + [skin]))
+        d["skin"] = skin
+    card_save(uid, d)
+    res = api_card_state(u, {})
+    res["skin"] = d["skin"]
+    return res
+
+
 def api_market_web(u, body):
     uid = u["user_id"]
     mine = q("SELECT COUNT(*) n FROM nft_items WHERE owner_id=? AND name LIKE 'Redo%'", (uid,), one=True)["n"]
@@ -9946,52 +10011,113 @@ def api_card_buy(u, body):
 
 
 def api_card_topup(u, body):
-    """Пополнение общего баланса с банка или архива."""
-    uid = u["user_id"]
-    if not card_get(uid).get("owned"):
-        return w_err("Сначала купи карту")
-    try:
-        amt = int(float(body.get("amount") or 0))
-    except (TypeError, ValueError):
-        return w_err("Введи сумму")
-    if amt < 1:
-        return w_err("Сумма должна быть больше нуля")
-    uu = get_user(uid)
-    bank = int(uu.get("bank_balance") or 0)
-    arch = int(uu.get("archive_coin") or 0)
-    if bank + arch < amt:
-        return w_err(f"В банке {fmt(bank)}, в архиве {fmt(arch)} — не хватает")
-    from_bank = min(bank, amt)
-    from_arch = amt - from_bank
-    if from_bank:
-        x("UPDATE users SET bank_balance=bank_balance-?, balance_coin=balance_coin+? WHERE user_id=? AND bank_balance>=?",
-          (from_bank, from_bank, uid, from_bank))
-    if from_arch:
-        x("UPDATE users SET archive_coin=archive_coin-?, balance_coin=balance_coin+? WHERE user_id=? AND archive_coin>=?",
-          (from_arch, from_arch, uid, from_arch))
-    ledger_add(uid, amt, "пополнение карты из банка/архива")
-    st = api_card_state(u, {})
-    st["msg"] = f"Карта пополнена на {fmt(amt)}"
-    return st
+    return w_err("Карта привязана к основному балансу — отдельного пополнения нет")
 
 
 def api_card_withdraw(u, body):
-    """Перевод с общего баланса в банк."""
-    uid = u["user_id"]
-    if not card_get(uid).get("owned"):
-        return w_err("Сначала купи карту")
+    return w_err("Карта привязана к основному балансу — снимать нечего")
+
+
+def card_merge_v1():
+    """Переносит старый отдельный баланс карты на основной счёт (один кошелёк)."""
+    if kv_get("card:merge:v1"):
+        return
     try:
-        amt = int(float(body.get("amount") or 0))
-    except (TypeError, ValueError):
-        return w_err("Введи сумму")
-    if amt < 1:
-        return w_err("Сумма должна быть больше нуля")
-    if not spend(uid, amt):
-        return w_err("Недостаточно RCOIN")
-    x("UPDATE users SET bank_balance=bank_balance+? WHERE user_id=?", (amt, uid))
-    st = api_card_state(u, {})
-    st["msg"] = f"В банк переведено {fmt(amt)}"
-    return st
+        for r in q("SELECT key, value FROM kv WHERE key LIKE 'card:%'"):
+            try:
+                uid = int(str(r["key"]).split(":", 1)[1])
+                d = json.loads(r["value"] or "{}")
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            old = int(d.get("keeper") or 0)
+            if old > 0:
+                add_coin(uid, old)
+            d["keeper"] = 0
+            d["linked"] = True
+            card_save(uid, d)
+        kv_set("card:merge:v1", "1")
+        log.info("Баланс карт объединён с основным")
+    except Exception:
+        log.exception("card_merge_v1")
+
+
+def _hex_rgb(value: str, default=(59, 130, 246)):
+    try:
+        v = str(value or "").strip().lstrip("#")
+        if len(v) == 3:
+            v = "".join(c * 2 for c in v)
+        return tuple(int(v[i:i + 2], 16) for i in (0, 2, 4))
+    except Exception:
+        return default
+
+
+def keeper_card_png(uid: int) -> bytes:
+    """PNG карты Rubin Keeper для цитирования в балансе."""
+    d = card_get(uid)
+    u = get_user(uid) or {}
+    base = _hex_rgb(d.get("color"), (59, 130, 246))
+    W, H = 1000, 620
+    dark = _redu_mix(base, (0, 0, 0), 0.62)
+    light = _redu_mix(base, (255, 255, 255), 0.55)
+    sig = hashlib.md5((f"{uid}|{u.get('balance_coin')}|{d.get('color')}|"
+                       f"{d.get('nfts')}|{d.get('skin')}|keeper:v3").encode()).hexdigest()[:10]
+    path = NFT_DIR / f"keeper_{uid}_{sig}.png"
+    if path.is_file():
+        return path.read_bytes()
+    im = _redu_grad(W, H, base, dark)
+    im = _redu_glow(im, int(W * 0.18), int(H * 0.05), 420, light, 120)
+    im = _redu_glow(im, int(W * 0.88), int(H * 0.85), 360, dark, 100)
+    skin_pattern = str(d.get("skin") or "")
+    if skin_pattern in CARD_SKINS and skin_pattern:
+        try:
+            im = _redu_pattern(im, skin_pattern, base, light, light, int(uid) + 7)
+        except Exception:
+            log.debug("keeper skin", exc_info=True)
+    dr = ImageDraw.Draw(im, "RGBA")
+    dr.rounded_rectangle((18, 18, W - 18, H - 18), 36, outline=light + (120,), width=3)
+    dr.text((48, 40), "RUBIN KEEPER", font=_nft_font(True, 30), fill=(255, 255, 255, 235))
+    dr.text((50, 82), "BLACK COLLECTION", font=_nft_font(True, 14), fill=(255, 255, 255, 150))
+    bal = int(u.get("balance_coin") or 0)
+    dr.text((50, 150), f"{fmt(bal)}", font=_nft_font(True, 58), fill=(255, 255, 255, 245))
+    dr.text((54, 220), "RCOIN", font=_nft_font(True, 20), fill=(255, 255, 255, 185))
+    name = str(u.get("display_name") or u.get("first_name") or u.get("username") or "Игрок")[:22]
+    dr.text((50, H - 105), name.upper(), font=_nft_font(True, 24), fill=(255, 255, 255, 235))
+    num = 100000 + ((int(uid) * 7919) % 900000)
+    dr.text((50, H - 70), f"{str(num)[:4]} {str(num)[4:]}", font=_nft_font(True, 20),
+            fill=(255, 255, 255, 175))
+    # мини-модели, закреплённые на карте
+    try:
+        for idx, item in enumerate((d.get("nfts") or [])[:4]):
+            row = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (int(item.get("id") or 0), uid), one=True)
+            if not row:
+                continue
+            st = _redu_model_sticker(str(row.get("model") or ""))
+            if st is None:
+                continue
+            st = st.copy()
+            st = _redu_fit_height(st, 150)
+            x = int(W * 0.58) + (idx % 2) * 160
+            y = int(H * 0.18) + (idx // 2) * 160
+            im.alpha_composite(st, (x, y))
+    except Exception:
+        log.debug("keeper stickers", exc_info=True)
+    # блик
+    shine = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shine)
+    sd.polygon([(W * 0.62, 0), (W * 0.78, 0), (W * 0.42, H), (W * 0.26, H)],
+               fill=(255, 255, 255, 18))
+    im = Image.alpha_composite(im, shine)
+    out = io.BytesIO()
+    im.convert("RGB").save(out, "PNG", optimize=False, compress_level=4)
+    data = out.getvalue()
+    try:
+        NFT_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    except Exception:
+        pass
+    return data
 
 
 def api_card_save(u, body):
@@ -10002,6 +10128,9 @@ def api_card_save(u, body):
     color = str(body.get("color") or "")
     if color in d.get("colors", []):
         d["color"] = color
+    skin = body.get("skin")
+    if isinstance(skin, str) and skin in (d.get("skins") or [""]):
+        d["skin"] = skin
     raw = body.get("nfts")
     if isinstance(raw, list):
         out = []
@@ -10238,7 +10367,7 @@ async def start_web():
               "snowman_state": a_snowman_state, "snowman_collect": a_snowman_collect, "snowman_build": a_snowman_build,
               "web_coin": api_web_coin, "web_dice": api_web_dice, "web_mines": api_web_mines, "web_tower": api_web_tower,
               "card_state": api_card_state, "card_buy": api_card_buy, "card_save": api_card_save,
-              "card_color": api_card_buy_color, "market_web": api_market_web, "mafia": api_mafia,
+              "card_color": api_card_buy_color, "card_skin": api_card_buy_skin, "market_web": api_market_web, "mafia": api_mafia,
               "card_topup": api_card_topup, "card_withdraw": api_card_withdraw,
               "card_link": api_card_link}
     routes.update({"trade_state": api_trade_state, "trade_buy": api_trade_buy,
@@ -10940,6 +11069,16 @@ def redo_edition_left() -> int:
     return max(0, REDO_EDITION - used)
 
 
+def redo_new_item(uid: int, price: int) -> dict:
+    """Новая Redo: белая база без фона, узора и модели. Всё это откроет улучшение."""
+    no = REDO_EDITION - redo_edition_left() + 1
+    n = market_admin_create(f"Redo #{no}", "Стандартный", "Белый", "common", uid)
+    x("UPDATE nft_items SET level=1, rarity='common', price=?, model='Стандартный', "
+      "background='Белый', art_style='' WHERE id=?", (int(price), int(n["id"])))
+    make_nft_image(int(n["id"]))
+    return n
+
+
 def redo_buy(uid: int, source: str = "balance") -> dict:
     """Redo — NPC-коллекция строго на 500 экземпляров на весь бот."""
     if redo_edition_left() <= 0:
@@ -10948,10 +11087,8 @@ def redo_buy(uid: int, source: str = "balance") -> dict:
     if source == "keeper":
         if not card_keeper_take(uid, price):
             return {"ok": False, "err": f"На карте {fmt(card_keeper(uid))} RCOIN, нужно {fmt(price)}"}
-        n = market_admin_create(f"Redo #{REDO_EDITION - redo_edition_left() + 1}", "Космический",
-                                "Abyss Violet", "epic", uid)
-        x("UPDATE nft_items SET level=3 WHERE id=?", (n["id"],))
-        make_nft_image(n["id"])
+        kv_set("redo:used", str(REDO_EDITION - redo_edition_left() + 1))
+        n = redo_new_item(uid, price)
         n.update({"price": price, "left": redo_edition_left()})
         return n
     u = get_user(uid)
@@ -10966,10 +11103,7 @@ def redo_buy(uid: int, source: str = "balance") -> dict:
             err += f", в архиве {fmt(u['archive_coin'])}"
         return {"ok": False, "err": err}
     kv_set("redo:used", str(REDO_EDITION - redo_edition_left() + 1))
-    n = market_admin_create(f"Redo #{REDO_EDITION - redo_edition_left() + 1}", "Космический",
-                            "Abyss Violet", "epic", uid)
-    x("UPDATE nft_items SET level=3 WHERE id=?", (n["id"],))
-    make_nft_image(n["id"])
+    n = redo_new_item(uid, price)
     n.update({"price": price, "left": redo_edition_left()})
     return n
 
@@ -11313,7 +11447,8 @@ def enter_kb(uid: int) -> InlineKeyboardMarkup:
 
 def enter_admin_kb(uid: int) -> InlineKeyboardMarkup:
     rows, row = [], []
-    for label, data in ADMIN_ITEMS:
+    items = [it for it in ADMIN_ITEMS if it[1] != "adm:nft_create" or int(uid) == int(OWNER_ID)]
+    for label, data in items:
         row.append(btn(label, data))
         if len(row) == 2:
             rows.append(row)
@@ -11353,19 +11488,94 @@ def reply_enter_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[btn("ENTER", "enter:menu")]])
 
 
+def card_caption(uid: int) -> str:
+    d = card_get(uid)
+    u = get_user(uid) or {}
+    skin = CARD_SKINS.get(str(d.get("skin") or ""), ("Без узора", 0))[0]
+    color = CARD_COLOR_NAMES.get(str(d.get("color") or ""), "Синий")
+    return box("RUBIN KEEPER",
+               f"Баланс: <b>{fmt(u.get('balance_coin') or 0)}</b> RCOIN",
+               f"Цвет: {color} · Скин: {skin}",
+               "Баланс и карта — один счёт, два способа оплаты.")
+
+
+def card_kb(uid: int) -> InlineKeyboardMarkup:
+    return kb([btn("Пополнить", "bal:topup", "donate", style="success")],
+              [btn("Скины", "card:skins", "nft")],
+              [btn("Обновить", "card:home", "rubin")],
+              [btn("Назад", "menu:main", "door")])
+
+
 @dp.message(Command("keeper"))
 @dp.message(Command("card"))
 async def cmd_card(message: Message):
-    d = card_get(message.from_user.id)
+    uid = message.from_user.id
+    d = card_get(uid)
     if d["owned"]:
-        return await message.reply(box("RUBIN KEEPER", "Карта уже в профиле веб-приложения.",
-                                       "Скины (включая «Блек» и «Чёрный») покупаются там же.",
-                                       "Кнопка «Прикрепить к балансу» — все покупки пойдут с карты."))
+        return await message.reply_photo(BufferedInputFile(keeper_card_png(uid), filename="keeper.png"),
+                                         caption=card_caption(uid), reply_markup=card_kb(uid))
     await message.reply(
         box("RUBIN KEEPER", "Уникальная NFT-карта в профиле: свой цвет, свои NFT, перетаскивание.",
             f"Цена: <b>{fmt(CARD_PRICE_COINS)}</b> RCOIN или <b>{CARD_PRICE_STARS}</b> Stars."),
         reply_markup=kb([btn("Купить за RCOIN", "card:buy:coins", "diamond")],
                         [btn("Купить за Stars", "card:buy:stars", "nft")]))
+
+
+@dp.callback_query(F.data == "card:home")
+async def cb_card_home(cb: CallbackQuery):
+    uid = cb.from_user.id
+    if not card_get(uid).get("owned"):
+        await safe_edit(cb, box("RUBIN KEEPER", "Уникальная карта в профиле: цвет, узоры, свои NFT.",
+                                f"Цена: <b>{fmt(CARD_PRICE_COINS)}</b> RCOIN или <b>{CARD_PRICE_STARS}</b> Stars."),
+                        kb([btn("Купить за RCOIN", "card:buy:coins", "diamond")],
+                           [btn("Купить за Stars", "card:buy:stars", "nft")],
+                           [btn("Назад", "bal:main", "door")]))
+        return await ans(cb)
+    await cb.message.answer_photo(BufferedInputFile(keeper_card_png(uid), filename="keeper.png"),
+                                  caption=card_caption(uid), reply_markup=card_kb(uid))
+    await ans(cb)
+
+
+@dp.callback_query(F.data == "card:skins")
+async def cb_card_skins(cb: CallbackQuery):
+    uid = cb.from_user.id
+    d = card_get(uid)
+    if not d.get("owned"):
+        return await ans(cb, "Сначала купи карту", True)
+    have = d.get("skins") or [""]
+    rows, row = [], []
+    for key, (name, price) in CARD_SKINS.items():
+        owned = key in have
+        label = f"{'✓ ' if owned else ''}{name}" + ("" if owned else f" · {fmt(price)}")
+        row.append(btn(label, f"card:skin:{key}", style="success" if owned else None))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("Назад", "card:home", "door")])
+    await safe_edit(cb, box("СКИНЫ КАРТЫ", "Узор поверх цвета. Нажми, чтобы купить и применить."), kb(*rows))
+    await ans(cb)
+
+
+@dp.callback_query(F.data.startswith("card:skin:"))
+async def cb_card_skin(cb: CallbackQuery):
+    uid = cb.from_user.id
+    key = cb.data.split(":", 2)[2]
+    d = card_get(uid)
+    if not d.get("owned"):
+        return await ans(cb, "Сначала купи карту", True)
+    if key not in CARD_SKINS:
+        return await ans(cb, "Нет такого скина", True)
+    if key not in (d.get("skins") or [""]):
+        price = CARD_SKINS[key][1]
+        if price and not spend(uid, price):
+            return await ans(cb, f"Нужно {fmt(price)} RCOIN", True)
+        d["skins"] = sorted(set(list(d.get("skins") or [""]) + [key]))
+    d["skin"] = key
+    card_save(uid, d)
+    await ans(cb, "Скин применён", True)
+    await cb_card_skins(cb)
 
 
 @dp.callback_query(F.data == "card:buy:coins")
@@ -13603,7 +13813,7 @@ def redu_card_png(level: int = 1) -> bytes:
 
 
 # ===================== REDO ART V2: модель, фон, узор, бирка =====================
-REDU_ART_VERSION = 13
+REDU_ART_VERSION = 12
 _REDU_CUT: Optional[Image.Image] = None
 _REDU_LOGO: Optional[Image.Image] = None
 _REDU_FONTS: Dict[Tuple[bool, int], Any] = {}
@@ -13775,16 +13985,24 @@ def _redu_cutout() -> Image.Image:
             if 0 <= nx < w and 0 <= ny < h and not seen[ny * w + nx] and white(nx, ny):
                 seen[ny * w + nx] = 1
                 q.append((nx, ny))
+    # Убираем только светлый фон логотипа и подписи, персонажа не трогаем.
     for y in range(h):
         for x in range(w):
             r, g, b, a = px[x, y]
             if not a:
                 continue
-            if (x < int(w * 0.14) and y < int(h * 0.52)) or (
-                    y > int(h * 0.90) and max(r, g, b) - min(r, g, b) < 28 and max(r, g, b) > 135):
-                px[x, y] = (0, 0, 0, 0)
+            light = min(r, g, b) > 150 and max(r, g, b) - min(r, g, b) < 42
+            if light and ((x < int(w * 0.15) and y < int(h * 0.52)) or y > int(h * 0.91)):
+                px[x, y] = (r, g, b, 0)
     bbox = crop.getbbox()
-    _REDU_CUT = crop.crop(bbox) if bbox else crop
+    if not bbox:
+        _REDU_CUT = crop
+        return _REDU_CUT
+    cut = crop.crop(bbox)
+    # мягкий край: убираем полупрозрачный ореол от исходного фона
+    alpha = cut.getchannel("A").point(lambda v: 0 if v < 26 else v)
+    cut.putalpha(alpha)
+    _REDU_CUT = cut
     return _REDU_CUT
 
 
@@ -14050,6 +14268,44 @@ def _redu_accessory(im: Image.Image, model: str, seed: int) -> Image.Image:
     elif name == "Изумрудный":
         d.polygon([(cx, hy - 50), (cx + 40, hy - 10), (cx, hy + 34), (cx - 40, hy - 10)],
                   fill=(40, 220, 140, 240), outline=(10, 60, 40, 255))
+    else:
+        # «Модель NN» без файла-стикера: рисуем свой аксессуар, чтобы модели отличались.
+        no = _model_no(name)
+        if no:
+            pal = [(255, 210, 90), (120, 200, 255), (255, 120, 170), (150, 255, 180),
+                   (200, 150, 255), (255, 160, 90), (120, 255, 240), (240, 240, 255)]
+            col = pal[(no - 1) % len(pal)]
+            kind = (no - 1) % 8
+            ink = (18, 18, 24, 255)
+            if kind == 0:      # кепка
+                d.ellipse((cx - 62, hy - 46, cx + 62, hy + 14), fill=col + (245,), outline=ink, width=3)
+                d.rectangle((cx - 8, hy + 2, cx + 92, hy + 20), fill=col + (245,), outline=ink, width=3)
+            elif kind == 1:    # очки
+                d.rounded_rectangle((cx - 78, hy - 6, cx - 6, hy + 46), 12, fill=(10, 12, 20, 190),
+                                    outline=col + (255,), width=4)
+                d.rounded_rectangle((cx + 6, hy - 6, cx + 78, hy + 46), 12, fill=(10, 12, 20, 190),
+                                    outline=col + (255,), width=4)
+                d.line((cx - 6, hy + 18, cx + 6, hy + 18), fill=col + (255,), width=4)
+            elif kind == 2:    # наушники
+                d.arc((cx - 74, hy - 62, cx + 74, hy + 62), 190, 350, fill=col + (255,), width=9)
+                for x in (cx - 80, cx + 62):
+                    d.rounded_rectangle((x, hy - 6, x + 18, hy + 52), 9, fill=col + (250,), outline=ink, width=2)
+            elif kind == 3:    # корона
+                d.polygon([(cx - 64, hy + 10), (cx - 64, hy - 44), (cx - 30, hy - 12),
+                           (cx, hy - 58), (cx + 30, hy - 12), (cx + 64, hy - 44), (cx + 64, hy + 10)],
+                          fill=col + (250,), outline=ink)
+            elif kind == 4:    # маска
+                d.rounded_rectangle((cx - 66, hy + 6, cx + 66, hy + 52), 16, fill=col + (235,), outline=ink, width=3)
+                d.ellipse((cx - 40, hy + 16, cx - 18, hy + 38), fill=(255, 255, 255, 210))
+                d.ellipse((cx + 18, hy + 16, cx + 40, hy + 38), fill=(255, 255, 255, 210))
+            elif kind == 5:    # рога
+                d.polygon([(cx - 58, hy), (cx - 92, hy - 74), (cx - 26, hy - 22)], fill=col + (245,), outline=ink)
+                d.polygon([(cx + 58, hy), (cx + 92, hy - 74), (cx + 26, hy - 22)], fill=col + (245,), outline=ink)
+            elif kind == 6:    # нимб
+                d.ellipse((cx - 60, hy - 78, cx + 60, hy - 40), outline=col + (245,), width=7)
+            else:              # шарф
+                d.rounded_rectangle((cx - 92, fy - 26, cx + 92, fy + 20), 20, fill=col + (240,), outline=ink, width=3)
+                d.rectangle((cx + 48, fy + 12, cx + 80, fy + 120), fill=col + (220,), outline=ink, width=2)
     return im
 
 
@@ -14142,6 +14398,9 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
         else:
             char = _redu_fit_height(char, 500)
             char = _redu_accessory(char, model, seed)
+        bb = char.getbbox()
+        if bb:
+            char = char.crop(bb)
         pad = 18
         im = Image.new("RGBA", (char.width + pad * 2, char.height + pad * 2), (0, 0, 0, 0))
         im.alpha_composite(char, (pad, pad))
@@ -14657,28 +14916,77 @@ def nft_public_url(url: str) -> str:
 
 
 def balance_kb(uid: int) -> InlineKeyboardMarkup:
-    """Кнопки баланса — вертикально, недоступные бонусы скрываются."""
-    rows = []
+    """Кнопки баланса: пополнение, бонусы и своя карта."""
+    rows = [[btn("Пополнить карту" if card_get(uid).get("owned") else "Пополнить баланс",
+                 "bal:topup", "donate", style="success")]]
     if bonus_state(get_user(uid))[0]:
         rows.append([btn("Бонус", "bal:bonus", "donate", style="success")])
     if daily5_available(uid):
         rows.append([btn("Ежедневный", "bal:daily", "star", style="success")])
     rows.append([btn("Заработать", "bal:earn", "balance", style="primary")])
+    rows.append([btn("Карта", "card:home", "nft", style="primary")])
     return kb(*rows)
 
 
+def balance_png(uid: int) -> bytes:
+    """Картинка баланса: NFT, закреплённый в балансе, иначе своя карта Keeper."""
+    try:
+        nid = int(get_user(uid).get("balance_nft_id") or 0)
+        if nid:
+            row = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (nid, uid), one=True)
+            if row:
+                data = make_nft_image(nid) or b""
+                if data:
+                    return data
+        if card_get(uid).get("owned"):
+            return keeper_card_png(uid)
+    except Exception:
+        log.debug("balance photo", exc_info=True)
+    return b""
+
+
 async def send_balance(message: Message, uid: int):
-    """Баланс цитатой + превью карты (или закреплённого NFT)."""
+    """Баланс ответом на сообщение «б»: фото карты/NFT + сумма. Карта обновляется всегда."""
     text = balance_text(uid)
     markup = balance_kb(uid)
-    public = ""
-    url, cap = nft_photo(uid, "balance")
-    public = nft_public_url(url)
-    if not public and WEBAPP_URL and card_get(uid).get("owned"):
-        bal = int(get_user(uid).get("balance_coin") or 0)
-        public = f"{WEBAPP_URL}/card/{uid}.png?v={bal}"
-    preview = LinkPreviewOptions(url=public, prefer_large_media=True, show_above_text=True) if public else None
-    await message.reply(text, reply_markup=markup, link_preview_options=preview)
+    photo = balance_png(uid)
+    if photo:
+        await message.reply_photo(BufferedInputFile(photo, filename=f"balance_{uid}.png"),
+                                  caption=text, reply_markup=markup)
+        return
+    await message.reply(text, reply_markup=markup)
+
+
+# Пополнение: 1 ⭐ = DONATE_RATE RCOIN, деньги сразу на баланс и на карту (один счёт).
+TOPUP_PACKS = [(100_000_000, 10), (500_000_000, 50), (1_000_000_000, 100)]
+
+
+def topup_view() -> Tuple[str, InlineKeyboardMarkup]:
+    rows = [[btn(f"{fmt(coins)} RCOIN · {stars} ⭐", f"bal:top:{coins}")] for coins, stars in TOPUP_PACKS]
+    rows.append([btn("Своя сумма", "don:stars", "donate")])
+    return box(f"{E('donate')} <b>Пополнение</b>",
+               "Деньги приходят на баланс и сразу на карту — это один счёт.",
+               f"Курс: 1 ⭐ = {fmt(DONATE_RATE)} RCOIN"), kb(*rows)
+
+
+@dp.callback_query(F.data == "bal:topup")
+async def cb_bal_topup(cb: CallbackQuery):
+    t, k = topup_view()
+    await safe_edit(cb, t, k)
+    await ans(cb)
+
+
+@dp.callback_query(F.data.startswith("bal:top:"))
+async def cb_bal_top(cb: CallbackQuery):
+    try:
+        coins = int(cb.data.split(":")[2])
+    except (IndexError, ValueError):
+        return await ans(cb, "Неверная сумма", True)
+    stars = max(DONATE_MIN_STARS, coins // DONATE_RATE)
+    if await _donate_invoice(cb.from_user.id, stars):
+        await ans(cb, "Счёт отправлен")
+    else:
+        await ans(cb, "Не вышло", True)
 
 
 async def send_profile_photo(message: Message, uid: int):
@@ -15362,6 +15670,8 @@ def mint_nft(uid: int) -> tuple:
 
 @dp.callback_query(F.data == "ev:mint")
 async def cb_ev_mint(cb: CallbackQuery):
+    if cb.from_user.id != OWNER_ID:
+        return await ans(cb, "Создание NFT — только для владельца", True)
     ok, msg = mint_nft(cb.from_user.id)
     await safe_edit(cb, msg, kb([btn("Отчеканить ещё", "ev:mint"), btn("Баланс", "bal:main", "door")]))
     await ans(cb, "Готово" if ok else "Мало RCOIN", True)
@@ -15487,7 +15797,7 @@ def api_case_open(u, body):
 def api_admin_nft_create(u, body):
     uid = u["user_id"]
     if int(uid) != int(OWNER_ID):
-        return w_err("Только для владельца")
+        return w_err("Кастомный NFT — только для владельца")
     name = (str(body.get("name") or "").strip() or "Кастомный NFT")[:30]
     try:
         number = int(body.get("number", 0) or 0)
@@ -15695,7 +16005,7 @@ def api_nft_to_archive(u, body):
 
 def api_nft_mint(u, body):
     if int(u["user_id"]) != int(OWNER_ID):
-        return w_err("Создание NFT доступно только владельцу")
+        return w_err("Создание NFT — только для владельца")
     try:
         ok, msg = mint_nft(u["user_id"])
     except Exception as e:
@@ -15886,57 +16196,6 @@ async def avatar_asset(request: web.Request):
     if not name or not path.is_file():
         raise web.HTTPNotFound()
     return web.FileResponse(path, headers={"Cache-Control": "public, max-age=3600"})
-
-
-def _hex_rgb(c: str, fallback=(59, 130, 246)) -> tuple:
-    c = str(c or "").strip().lstrip("#")
-    if len(c) == 3:
-        c = "".join(ch * 2 for ch in c)
-    try:
-        return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
-    except (TypeError, ValueError):
-        return fallback
-
-
-def keeper_card_png(uid: int) -> bytes:
-    """PNG-карта для превью в балансе: цвет, имя, баланс и мини-модели."""
-    u = get_user(uid)
-    d = card_get(uid)
-    W, H = 1000, 620
-    base = _hex_rgb(d.get("color"), (59, 130, 246))
-    light = tuple(min(255, int(v + (255 - v) * 0.55)) for v in base)
-    dark = tuple(max(0, int(v * 0.35)) for v in base)
-    im = Image.new("RGBA", (W, H), base + (255,))
-    im = _redu_glow(im, int(W * 0.22), int(H * 0.10), 620, light, 120)
-    im = _redu_glow(im, int(W * 0.92), int(H * 0.98), 520, dark, 100)
-    d0 = ImageDraw.Draw(im, "RGBA")
-    d0.ellipse((int(W * 0.72), int(H * 0.10), int(W * 1.18), int(H * 0.92)),
-               outline=light + (45,), width=70)
-    d0.text((46, 38), "RUBIN KEEPER", font=_redu_font(True, 24), fill=(255, 255, 255, 230))
-    d0.text((48, 74), "CARD", font=_redu_font(True, 13), fill=(255, 255, 255, 150))
-    bal = fmt(int(u.get("balance_coin") or 0))
-    d0.text((46, 180), bal, font=_redu_font(True, 74), fill=(255, 255, 255, 255))
-    d0.text((50, 268), "RCOIN", font=_redu_font(True, 22), fill=(255, 255, 255, 190))
-    name = str(u.get("display_name") or u.get("username") or "Игрок")[:24]
-    d0.text((48, H - 116), name, font=_redu_font(True, 30), fill=(255, 255, 255, 245))
-    num = f"•••• {int(uid) % 10000:04d}"
-    d0.text((48, H - 72), num, font=_redu_font(True, 20), fill=(255, 255, 255, 150))
-    try:
-        items = (d.get("nfts") or [])[:3]
-        for i, it in enumerate(items):
-            row = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?",
-                    (int(it.get("id") or 0), uid), one=True)
-            if not row:
-                continue
-            char = _redu_model_sticker(row.get("model")) or _redu_cutout()
-            char = _redu_fit_height(char.copy(), 210)
-            px = W - 210 - (len(items) - 1 - i) * 88
-            im.alpha_composite(char, (px, H - char.height - 8))
-    except Exception:
-        log.debug("keeper card nfts", exc_info=True)
-    out = io.BytesIO()
-    im.convert("RGB").save(out, "PNG", optimize=True)
-    return out.getvalue()
 
 
 async def keeper_card_asset(request: web.Request):
