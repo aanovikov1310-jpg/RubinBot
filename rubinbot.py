@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-RCOIN·BOT — игровой бот (aiogram 3.x) + веб-приложение (aiohttp) в одном файле.
+RUBIN·BOT — игровой бот (aiogram 3.x) + веб-приложение (aiohttp) в одном файле.
 
-Запуск:  pip install -U aiogram aiohttp  &&  BOT_TOKEN=... python rcoin_bot.py
+Запуск:  pip install -U aiogram aiohttp  &&  BOT_TOKEN=... python rubin_bot.py
 Render:  Start Command `python rubinbot.py`, переменные окружения см. README в ответе.
 Токен НЕ хранится в коде — только в переменной окружения BOT_TOKEN.
 """
@@ -24,7 +24,6 @@ try:
 except ImportError:  # локальный запуск на SQLite не требует psycopg2
     psycopg2 = None
     RealDictCursor = None
-_PG_INTEGRITY = psycopg2.IntegrityError if psycopg2 else sqlite3.IntegrityError
 import string
 import sys
 import time
@@ -56,7 +55,7 @@ try:
 except Exception:
     pass
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("rcoin")
+log = logging.getLogger("rubin")
 _BTN_FIELDS = getattr(InlineKeyboardButton, "model_fields", {})
 HAS_BUTTON_STYLE = "style" in _BTN_FIELDS
 HAS_BUTTON_ICON = "icon_custom_emoji_id" in _BTN_FIELDS
@@ -490,7 +489,8 @@ def deeplink(arg: str) -> str:
 
 
 # ============================ БАЗА ДАННЫХ ============================
-# На Render задайте DATABASE_URL от Neon/Supabase/другого PostgreSQL.
+# На Render используйте существующий DATABASE_URL PostgreSQL.
+# Миграции аддитивные: существующие пользователи, балансы, NFT и таблицы не удаляются.
 # SQLite оставлен только для локального запуска и тестов.
 AUTO_ID_TABLES = {"check_activations", "ads", "bet_history", "referrals", "transfer_history",
                   "promo_codes", "promo_uses", "nft_items", "gifts", "sessions", "trade_logs"}
@@ -668,7 +668,30 @@ def init_db():
     x("INSERT OR IGNORE INTO event_progress(id,boss_hp,boss_max,day,season) VALUES(1,0,0,'',1)")
     log.info("База данных готова: %s", "PostgreSQL" if DATABASE_URL else DB_FILE)
     init_tables()
+    install_balance_ledger()
 
+
+def install_balance_ledger():
+    """Idempotent audit log for every RUBIN balance change; existing balances are untouched."""
+    x("CREATE TABLE IF NOT EXISTS balance_ledger (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, delta BIGINT NOT NULL, balance_after BIGINT NOT NULL, reason TEXT NOT NULL DEFAULT 'balance_update', created_at BIGINT NOT NULL)") if DATABASE_URL else x("CREATE TABLE IF NOT EXISTS balance_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, delta INTEGER NOT NULL, balance_after INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT 'balance_update', created_at INTEGER NOT NULL)")
+    if DATABASE_URL:
+        x("""CREATE OR REPLACE FUNCTION rubin_log_balance_change() RETURNS TRIGGER AS $$
+        BEGIN
+          IF NEW.balance_coin IS DISTINCT FROM OLD.balance_coin THEN
+            INSERT INTO balance_ledger(user_id,delta,balance_after,reason,created_at)
+            VALUES(NEW.user_id, NEW.balance_coin-OLD.balance_coin, NEW.balance_coin, 'balance_update', EXTRACT(EPOCH FROM NOW())::BIGINT);
+          END IF;
+          RETURN NEW;
+        END; $$ LANGUAGE plpgsql""")
+        x("DROP TRIGGER IF EXISTS trg_rubin_balance_ledger ON users")
+        x("CREATE TRIGGER trg_rubin_balance_ledger AFTER UPDATE OF balance_coin ON users FOR EACH ROW EXECUTE FUNCTION rubin_log_balance_change()")
+    else:
+        x("DROP TRIGGER IF EXISTS trg_rubin_balance_ledger")
+        x("""CREATE TRIGGER trg_rubin_balance_ledger AFTER UPDATE OF balance_coin ON users
+        FOR EACH ROW WHEN NEW.balance_coin != OLD.balance_coin BEGIN
+          INSERT INTO balance_ledger(user_id,delta,balance_after,reason,created_at)
+          VALUES(NEW.user_id, NEW.balance_coin-OLD.balance_coin, NEW.balance_coin, 'balance_update', CAST(strftime('%s','now') AS INTEGER));
+        END""")
 
 def kv_get(key: str) -> Optional[str]:
     r = q("SELECT value FROM kv WHERE key=?", (key,), one=True)
@@ -1075,7 +1098,7 @@ async def take_bet(m: Message, u: Dict[str, Any], raw: str, count: int = 1) -> i
         return 0
     if not spend(u["user_id"], bet * count):
         bal = get_user(u["user_id"])["balance_coin"]
-        await m.reply(f"{E('lock')} <b>Недостаточно RCOIN!</b>\n💰 Баланс: {fmt(bal)}\n🎯 Нужно: {fmt(bet * count)}")
+        await m.reply(f"{E('lock')} <b>Недостаточно RUBIN!</b>\n💰 Баланс: {fmt(bal)}\n🎯 Нужно: {fmt(bet * count)}")
         return 0
     return bet
 
@@ -1083,14 +1106,14 @@ async def take_bet(m: Message, u: Dict[str, Any], raw: str, count: int = 1) -> i
 def result_text(u, ekey: str, title: str, bet: int, pay: int, lines=(), bal: int = 0) -> str:
     if pay > bet:
         head = f"{E(ekey)} <b>{title} — ПОБЕДА!</b>"
-        res = f"✅ Выигрыш: <b>+{fmt(pay - bet)}</b> RCOIN (выплата {fmt(pay)})"
+        res = f"✅ Выигрыш: <b>+{fmt(pay - bet)}</b> RUBIN (выплата {fmt(pay)})"
     elif pay == bet:
         head = f"{E(ekey)} <b>{title} — ВОЗВРАТ</b>"
         res = "🤝 Ставка возвращена"
     else:
         head = f"{E(ekey)} <b>{title} — ПРОИГРЫШ</b>"
-        res = f"❌ Проигрыш: <b>-{fmt(bet - pay)}</b> RCOIN" + (f" (возврат {fmt(pay)})" if pay else "")
-    return box(head, f"👤 {uname(u)}", *lines, f"💸 Ставка: {fmt(bet)}", res, f"📊 Баланс: {fmt(bal)} RCOIN")
+        res = f"❌ Проигрыш: <b>-{fmt(bet - pay)}</b> RUBIN" + (f" (возврат {fmt(pay)})" if pay else "")
+    return box(head, f"👤 {uname(u)}", *lines, f"💸 Ставка: {fmt(bet)}", res, f"📊 Баланс: {fmt(bal)} RUBIN")
 
 
 async def play_dice(m: Message, emoji: str, delay: float = 3.6) -> int:
@@ -1469,7 +1492,7 @@ def mines_kb(sid: int, st: dict, over: bool = False) -> InlineKeyboardMarkup:
 def mines_text(u, bet: int, st: dict, extra: str = "") -> str:
     k = len(st["open"])
     mult = mines_mult(st["m"], k)
-    return (f"{E('mines')} <b>МИНЫ</b>\n👤 {uname(u)}\n💸 Ставка: {fmt(bet)} RCOIN\n💣 Мин: {st['m']}\n"
+    return (f"{E('mines')} <b>МИНЫ</b>\n👤 {uname(u)}\n💸 Ставка: {fmt(bet)} RUBIN\n💣 Мин: {st['m']}\n"
             f"💎 Открыто: {k}\n📈 Множитель: <b>x{mult:.2f}</b>\n💰 Сейчас можно забрать: <b>{fmt(int(bet * mult))}</b>\n" + extra)
 
 
@@ -1511,7 +1534,7 @@ async def cb_mines(cb: CallbackQuery):
         if not sess_close(sid, "cancel"):
             return await ans(cb, "Игра уже завершена", True)
         add_coin(uid, s["bet"])
-        await safe_edit(cb, f"↩️ Игра отменена, ставка {fmt(s['bet'])} RCOIN возвращена.")
+        await safe_edit(cb, f"↩️ Игра отменена, ставка {fmt(s['bet'])} RUBIN возвращена.")
         return await ans(cb)
     r = mines_open(sid, uid, int(rest[0])) if act == "o" else mines_cash(sid, uid)
     if "err" in r:
@@ -1521,12 +1544,12 @@ async def cb_mines(cb: CallbackQuery):
         await safe_edit(cb, mines_text(u, bet, st, "\n<i>Выбери следующую клетку или забери выигрыш</i>"), mines_kb(sid, st))
         return await ans(cb)
     if r["status"] == "lost":
-        txt = box(f"{E('mines')} <b>МИНЫ — ВЗРЫВ! 💥</b>", f"👤 {uname(u)}", f"💸 Ставка: {fmt(bet)} RCOIN",
-                  f"❌ Проигрыш: -{fmt(bet)}", f"📊 Баланс: {fmt(r['balance'])} RCOIN")
+        txt = box(f"{E('mines')} <b>МИНЫ — ВЗРЫВ! 💥</b>", f"👤 {uname(u)}", f"💸 Ставка: {fmt(bet)} RUBIN",
+                  f"❌ Проигрыш: -{fmt(bet)}", f"📊 Баланс: {fmt(r['balance'])} RUBIN")
     else:
-        txt = box(f"{E('win')} <b>МИНЫ — ВЫИГРЫШ!</b>", f"👤 {uname(u)}", f"💸 Ставка: {fmt(bet)} RCOIN",
-                  f"📈 Множитель: x{r['mult']:.2f}", f"✅ Получено: <b>+{fmt(r['payout'])}</b> RCOIN",
-                  f"📊 Баланс: {fmt(r['balance'])} RCOIN")
+        txt = box(f"{E('win')} <b>МИНЫ — ВЫИГРЫШ!</b>", f"👤 {uname(u)}", f"💸 Ставка: {fmt(bet)} RUBIN",
+                  f"📈 Множитель: x{r['mult']:.2f}", f"✅ Получено: <b>+{fmt(r['payout'])}</b> RUBIN",
+                  f"📊 Баланс: {fmt(r['balance'])} RUBIN")
     await safe_edit(cb, txt, mines_kb(sid, st, over=True))
     await ans(cb, "💥 Мина!" if r["status"] == "lost" else "💰 Выигрыш зачислен", r["status"] == "lost")
 
@@ -1628,10 +1651,10 @@ def climb_text(u, bet: int, st: dict, extra: str = "") -> str:
     name = "БАШНЯ" if tower else "ПИРАМИДА"
     nxt = [f"{k} • <b>x{climb_mult(cols, b, k):.2f}</b>" for k in range(lvl + 1, min(lvl + 5, levels) + 1)]
     lines = [f"{E('games' if tower else 'pyramid')} <b>{name} · {'начни игру!' if lvl == 0 else 'игра идёт'}</b>",
-             f"👤 {uname(u)}", "┈┈┈┈┈┈┈┈┈┈┈┈", f"💣 Мин: {b}", f"💸 Ставка: {fmt(bet)} RCOIN"]
+             f"👤 {uname(u)}", "┈┈┈┈┈┈┈┈┈┈┈┈", f"💣 Мин: {b}", f"💸 Ставка: {fmt(bet)} RUBIN"]
     if lvl:
         m = climb_mult(cols, b, lvl)
-        lines += [f"💼 Пройдено: {lvl} из {levels}", f"💰 Выигрыш: x{m:.2f} / {fmt(int(bet * m))} RCOIN"]
+        lines += [f"💼 Пройдено: {lvl} из {levels}", f"💰 Выигрыш: x{m:.2f} / {fmt(int(bet * m))} RUBIN"]
     lines += ["", "⬆️ <b>Следующий уровень:</b>", "   ".join(nxt) or "—"]
     return "\n".join(lines) + extra
 
@@ -1684,7 +1707,7 @@ async def cb_climb(cb: CallbackQuery):
         if not sess_close(sid, "cancel"):
             return await ans(cb, "Игра уже завершена", True)
         add_coin(uid, s["bet"])
-        await safe_edit(cb, f"↩️ Игра отменена, ставка {fmt(s['bet'])} RCOIN возвращена.")
+        await safe_edit(cb, f"↩️ Игра отменена, ставка {fmt(s['bet'])} RUBIN возвращена.")
         return await ans(cb)
     r = climb_pick(sid, uid, int(rest[0])) if act == "p" else climb_cash(sid, uid)
     if "err" in r:
@@ -1696,10 +1719,10 @@ async def cb_climb(cb: CallbackQuery):
     name = "БАШНЯ" if st["kind"] == "tower" else "ПИРАМИДА"
     if r["status"] == "lost":
         txt = box(f"💥 <b>{name} — ПРОИГРЫШ</b>", f"👤 {uname(u)}", f"📊 Дошёл до уровня {len(st['picks']) - 1}",
-                  f"❌ -{fmt(bet)} RCOIN", f"📊 Баланс: {fmt(r['balance'])}")
+                  f"❌ -{fmt(bet)} RUBIN", f"📊 Баланс: {fmt(r['balance'])}")
     else:
         txt = box(f"{E('win')} <b>{name} — ВЫИГРЫШ!</b>", f"👤 {uname(u)}", f"📈 Множитель: x{r['mult']:.2f}",
-                  f"✅ Получено: <b>+{fmt(r['payout'])}</b> RCOIN", f"📊 Баланс: {fmt(r['balance'])}")
+                  f"✅ Получено: <b>+{fmt(r['payout'])}</b> RUBIN", f"📊 Баланс: {fmt(r['balance'])}")
     await safe_edit(cb, txt, climb_kb(sid, st, over=True))
     await ans(cb, "💥 Ловушка!" if r["status"] == "lost" else "💰 Выигрыш зачислен", r["status"] == "lost")
 
@@ -1915,14 +1938,14 @@ async def g_ttt(m: Message):
     ensure_user(opp)
     bet = parse_amount(p[1], u["balance_coin"])
     if bet <= 0 or u["balance_coin"] < bet:
-        await m.reply(f"{E('lock')} Недостаточно RCOIN для такой ставки.")
+        await m.reply(f"{E('lock')} Недостаточно RUBIN для такой ставки.")
         return
     o = get_user(opp.id)
     st = {"p1": u["user_id"], "p2": opp.id, "board": "-" * 9, "turn": u["user_id"],
           "names": {str(u["user_id"]): re.sub(r"<[^>]+>", "", uname(u, False)), str(opp.id): re.sub(r"<[^>]+>", "", uname(o, False))}}
     sid = sess_new(u["user_id"], "ttt", bet, st, "pending")
     await m.reply(f"{E('ttt')} {mention(opp.id, st['names'][str(opp.id)])}, тебя вызывает <b>{esc(st['names'][str(u['user_id'])])}</b> "
-                  f"в крестики-нолики на <b>{fmt(bet)}</b> RCOIN!",
+                  f"в крестики-нолики на <b>{fmt(bet)}</b> RUBIN!",
                   reply_markup=kb([btn("✅ Принять", f"tt:a:{sid}"), btn("❌ Отклонить", f"tt:d:{sid}")]))
 
 
@@ -1949,12 +1972,12 @@ async def cb_ttt(cb: CallbackQuery):
             return await ans(cb)
         if not spend(st["p1"], bet):
             x("UPDATE sessions SET status='cancel' WHERE id=?", (s["id"],))
-            await safe_edit(cb, "❌ У вызвавшего не хватает RCOIN.")
+            await safe_edit(cb, "❌ У вызвавшего не хватает RUBIN.")
             return await ans(cb)
         if not spend(st["p2"], bet):
             add_coin(st["p1"], bet)
             x("UPDATE sessions SET status='cancel' WHERE id=?", (s["id"],))
-            await safe_edit(cb, "❌ У тебя не хватает RCOIN.")
+            await safe_edit(cb, "❌ У тебя не хватает RUBIN.")
             return await ans(cb)
         await safe_edit(cb, tt_text(st, bet), tt_kb(s["id"], st["board"]))
         return await ans(cb, "Игра началась!")
@@ -1992,7 +2015,7 @@ async def cb_ttt(cb: CallbackQuery):
     b[i] = mark
     st["board"] = "".join(b)
     if any(st["board"][a] == st["board"][c] == st["board"][d] == mark for a, c, d in TT_LINES):
-        await end(uid, f"🏆 Победил <b>{esc(st['names'][str(uid)])}</b>! Приз {fmt(bet * 2 * 95 // 100)} RCOIN")
+        await end(uid, f"🏆 Победил <b>{esc(st['names'][str(uid)])}</b>! Приз {fmt(bet * 2 * 95 // 100)} RUBIN")
         return await ans(cb, "Победа!")
     if "-" not in st["board"]:
         await end(None, "🤝 Ничья — ставки возвращены")
@@ -2024,8 +2047,8 @@ def arena_text(a: dict, extra: str = "") -> str:
     pl = a["players"]
     n = len(pl)
     bank = a["bet"] * n
-    lines = [f"{E('games')} <b>АРЕНА</b> · ставка <b>{fmt(a['bet'])}</b> RCOIN",
-             f"{E('balance')} Банк: <b>{fmt(bank)}</b> RCOIN · игроков <b>{n}/{len(ARENA_MARKS)}</b>"]
+    lines = [f"{E('games')} <b>АРЕНА</b> · ставка <b>{fmt(a['bet'])}</b> RUBIN",
+             f"{E('balance')} Банк: <b>{fmt(bank)}</b> RUBIN · игроков <b>{n}/{len(ARENA_MARKS)}</b>"]
     if pl:
         lines.append("")
         for i, (uid, name) in enumerate(pl.items()):
@@ -2081,7 +2104,7 @@ async def cb_arena(cb: CallbackQuery):
     if len(a["players"]) >= len(ARENA_MARKS):
         return await ans(cb, "Арена заполнена", True)
     if not spend(uid, a["bet"]):
-        return await ans(cb, "Недостаточно RCOIN", True)
+        return await ans(cb, "Недостаточно RUBIN", True)
     a["players"][uid] = arena_name(get_user(uid))
     a["msg"] = cb.message
     await ans(cb, "Ты в арене!")
@@ -2134,7 +2157,7 @@ async def arena_run(aid: int):
         line = "".join("●" if i == target else c for i, c in enumerate(ring))
         await _arena_edit(a, box(f"{E('win')} <b>АРЕНА — РЕЗУЛЬТАТ</b>", line,
                                  f"Победитель: <b>{esc(pl[winner])}</b> {ARENA_MARKS[wi]}",
-                                 f"Выигрыш: <b>+{fmt(prize - a['bet'])}</b> RCOIN (банк {fmt(pool)}, комиссия {fmt(rake)})"))
+                                 f"Выигрыш: <b>+{fmt(prize - a['bet'])}</b> RUBIN (банк {fmt(pool)}, комиссия {fmt(rake)})"))
     except Exception:
         log.exception("arena")
         for uid in list(a["players"]):
@@ -2182,7 +2205,7 @@ async def cb_miner(cb: CallbackQuery):
         if r[col] >= 3:
             return await ans(cb, "Максимальный уровень 3", True)
         if not spend(uid, cost):
-            return await ans(cb, f"Нужно {fmt(cost)} RCOIN", True)
+            return await ans(cb, f"Нужно {fmt(cost)} RUBIN", True)
         if r["last_collect"] == 0:
             x("UPDATE miner_data SET last_collect=? WHERE user_id=?", (now(), uid))
         x(f"UPDATE miner_data SET {col}={col}+1 WHERE user_id=?", (uid,))
@@ -2199,7 +2222,7 @@ async def cb_miner(cb: CallbackQuery):
              (now(), pay, uid, r["last_collect"]))[0] != 1:
             return await ans(cb)
         add_coin(uid, pay)
-        await ans(cb, f"Собрано {fmt(pay)} RCOIN!", True)
+        await ans(cb, f"Собрано {fmt(pay)} RUBIN!", True)
     t, k = await v_miner(uid, True)
     await safe_edit(cb, t, k)
 
@@ -2243,9 +2266,9 @@ def main_kb(uid: int, private: bool) -> InlineKeyboardMarkup:
 async def v_main(uid: int, private: bool):
     u = get_user(uid)
     avail, left = bonus_state(u)
-    t = (f"{E('games')} <b>RCOIN·BOT</b> — удача на твоей стороне!\n\n"
-         f"{E('profile')} {uname(u, False)}\n{E('balance')} <b>{fmt(u['balance_coin'])}</b> RCOIN\n"
-         f"{E('diamond')} <b>{fmt(u['balance_point'])}</b> RBP\n{E('bank')} Банк: {fmt(u['bank_balance'])} RCOIN\n\n"
+    t = (f"{E('games')} <b>RUBIN·BOT</b> — удача на твоей стороне!\n\n"
+         f"{E('profile')} {uname(u, False)}\n{E('balance')} <b>{fmt(u['balance_coin'])}</b> RUBIN\n"
+         f"{E('diamond')} <b>{fmt(u['balance_point'])}</b> RBP\n{E('bank')} Банк: {fmt(u['bank_balance'])} RUBIN\n\n"
          + ("🎁 <b>Бонус доступен!</b>" if avail else f"⏳ Бонус через {dur(left)}") +
          "\n\nКоманды: <code>игры</code> · <code>помощь</code> · <code>склад</code> · <code>маркет</code>")
     return t, main_kb(uid, private)
@@ -2276,7 +2299,7 @@ async def v_profile(uid: int, private: bool):
          f"🎖 {rank_line(uid)}\n"
          f"💎 {esc(titles)}\n"
          f"📝 {esc(u['about_text'] or 'не указано')}</blockquote>\n"
-         f"<blockquote>{E('balance')} <b>{fmt(u['balance_coin'])}</b> RCOIN · {E('diamond')} {fmt(u['balance_point'])} RBP\n"
+         f"<blockquote>{E('balance')} <b>{fmt(u['balance_coin'])}</b> RUBIN · {E('diamond')} {fmt(u['balance_point'])} RBP\n"
          f"{E('bank')} Банк: {fmt(u['bank_balance'])} · ⭐ {fmt(u['stars_balance'])}\n"
          f"{E('games')} Игр: {n} · побед: {w} · {round(w / max(n, 1) * 100, 1)}%\n"
          f"{E('referral')} Рефералов: {refs}</blockquote>\n"
@@ -2351,7 +2374,7 @@ async def cmd_profile_emoji(message: Message, state: FSMContext):
 async def v_settings(uid: int, private: bool):
     u = get_user(uid)
     t = (f"{E('settings')} <b>Настройки</b>\n\n🔒 Анонимность: <b>{'включена' if u['is_anonymous'] else 'выключена'}</b>\n"
-         f"Скрывает имя в играх. Включение стоит 15 000 RCOIN.")
+         f"Скрывает имя в играх. Включение стоит 15 000 RUBIN.")
     return t, kb([btn("Выключить анонимность" if u["is_anonymous"] else "Включить анонимность (15 000)", "set:anon", "settings")],
                  [btn("Назад", "menu:profile", "door")])
 
@@ -2382,7 +2405,7 @@ async def v_help(uid: int, private: bool):
          "<code>передать подарок КОД @ник</code>\n\n"
          "<b>Ивенты:</b> <code>ивенты</code> · <code>игра снежки 10000</code> · <code>лабиринт 10000</code> · <code>помочь санте 100к</code> · <code>ежедневный</code> (бонус 5×5)\n\n"
          "<b>Профиль:</b> <code>эмодзи</code> (Premium) · <code>галочки</code> · <code>о себе Текст</code> · <code>сменить ник Имя</code>\n\n"
-         "<b>Прочее:</b> <code>/antiludo</code> (ответом, 100 000 RCOIN — блок игр на 5 мин) · <code>+юзер @ник</code> · "
+         "<b>Прочее:</b> <code>/antiludo</code> (ответом, 100 000 RUBIN — блок игр на 5 мин) · <code>+юзер @ник</code> · "
          "<code>сменить ник Имя</code> · <code>о себе Текст</code>\n\n"
          "Суммы: 1к = 1 000 · 1кк = 1 000 000 · 1ккк = 1 000 000 000 · <code>все</code> = весь баланс\n"
          f"Статус бота: ответы идут реплаем на твоё сообщение.")
@@ -2451,7 +2474,7 @@ async def cb_anon(cb: CallbackQuery):
         update_user(u["user_id"], is_anonymous=0)
     else:
         if not spend(u["user_id"], 15000):
-            return await ans(cb, "Нужно 15 000 RCOIN", True)
+            return await ans(cb, "Нужно 15 000 RUBIN", True)
         update_user(u["user_id"], is_anonymous=1)
     t, k = await v_settings(u["user_id"], True)
     await safe_edit(cb, t, k)
@@ -2481,14 +2504,12 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
         return await do_promo(message, args[6:])
     if args.startswith("check_"):
         return await do_check(message, args[6:], state)
-    if args.startswith("parena_"):
-        return await handle_parena_start(message, args[7:])
     if args:
         try_referral(uid, args.replace("ref_", ""))
     t, k = await v_main(uid, message.chat.type == "private")
     if Path(IMAGE_PATH).exists() and message.chat.type == "private":
         try:
-            await message.reply_photo(FSInputFile(IMAGE_PATH), caption=f"{E('games')} <b>Добро пожаловать в RCOIN·BOT!</b>")
+            await message.reply_photo(FSInputFile(IMAGE_PATH), caption=f"{E('games')} <b>Добро пожаловать в RUBIN·BOT!</b>")
         except Exception as e:
             log.debug("start photo: %s", e)
     await message.reply(t, reply_markup=k)
@@ -2506,7 +2527,7 @@ async def cb_bonus(cb: CallbackQuery):
            (BONUS_AMOUNT, now(), u["user_id"], now() - 3600))[0]
     if not ok:
         return await ans(cb, "Бонус пока недоступен", True)
-    await ans(cb, f"🎁 +{fmt(BONUS_AMOUNT)} RCOIN!", True)
+    await ans(cb, f"🎁 +{fmt(BONUS_AMOUNT)} RUBIN!", True)
     t, k = await v_main(u["user_id"], cb.message.chat.type == "private")
     await safe_edit(cb, t, k)
 
@@ -2542,7 +2563,7 @@ async def cmd_bonus(message: Message, state: FSMContext):
            (BONUS_AMOUNT, now(), u["user_id"], now() - 3600))[0]
     if not ok:
         return await message.reply(f"⏳ Бонус недоступен. Следующий через {dur(u['bonus_last_time'] + 3600 - now())}.")
-    await message.reply(f"{E('donate')} <b>Бонус получен: +{fmt(BONUS_AMOUNT)} RCOIN!</b>\nСледующий через 1 час.")
+    await message.reply(f"{E('donate')} <b>Бонус получен: +{fmt(BONUS_AMOUNT)} RUBIN!</b>\nСледующий через 1 час.")
 
 
 @dp.message(P("барабан"))
@@ -2554,13 +2575,13 @@ async def cmd_drum(message: Message):
         return
     win = random.randint(1000, 500000)
     add_coin(u["user_id"], win)
-    await message.reply(box(f"{E('spin')} <b>БАРАБАН!</b>", f"🎉 Ты выиграл <b>{fmt(win)}</b> RCOIN", "Следующий спин через 24 часа"))
+    await message.reply(box(f"{E('spin')} <b>БАРАБАН!</b>", f"🎉 Ты выиграл <b>{fmt(win)}</b> RUBIN", "Следующий спин через 24 часа"))
 
 
 @dp.message(P("поинт"))
 async def cmd_point(message: Message):
     u = get_user(message.from_user.id)
-    await message.reply(f"{E('diamond')} Твой баланс RBP: <b>{fmt(u['balance_point'])}</b>\n1 RBP = 50 000 RCOIN · обмен: <code>обмен</code>")
+    await message.reply(f"{E('diamond')} Твой баланс RBP: <b>{fmt(u['balance_point'])}</b>\n1 RBP = 50 000 RUBIN · обмен: <code>обмен</code>")
 
 
 @dp.message(P("статистика"))
@@ -2569,7 +2590,7 @@ async def cmd_stats(message: Message):
     st = q("SELECT COUNT(*) n, SUM(is_win) w, SUM(win_amount) s FROM bet_history WHERE user_id=?", (u["user_id"],), one=True)
     if not st["n"]:
         return await message.reply("📊 Ты ещё не сыграл ни одной игры.")
-    await message.reply(f"📊 <b>Статистика</b>\n🎯 Игр: {st['n']}\n✅ Побед: {st['w'] or 0}\n💰 Выплат всего: {fmt(st['s'] or 0)} RCOIN\n"
+    await message.reply(f"📊 <b>Статистика</b>\n🎯 Игр: {st['n']}\n✅ Побед: {st['w'] or 0}\n💰 Выплат всего: {fmt(st['s'] or 0)} RUBIN\n"
                         f"📈 Процент побед: {round((st['w'] or 0) / st['n'] * 100, 1)}%")
 
 
@@ -2681,7 +2702,7 @@ async def cmd_miner(message: Message):
 @view("top")
 async def v_top(uid: int, private: bool):
     return (f"{E('star')} <b>ТОП ИГРОКОВ</b>\nВыбери категорию:",
-            kb([btn("По RCOIN", "top:coin", "balance"), btn("По RBP", "top:rbp", "diamond")],
+            kb([btn("По RUBIN", "top:coin", "balance"), btn("По RBP", "top:rbp", "diamond")],
                [btn("По играм", "top:games", "games"), btn("За день", "top:day", "games")],
                [btn("Неделя (конкурс)", "top:week", "star")], [btn("Назад", "menu:main", "door")]))
 
@@ -2694,7 +2715,7 @@ async def cb_top(cb: CallbackQuery):
     kind = cb.data.split(":")[1]
     d = int(time.time()) // 86400
     if kind == "coin":
-        rows = q("SELECT display_name n, balance_coin v FROM users ORDER BY balance_coin DESC LIMIT 10"); title, unit = "ПО RCOIN", "RCOIN"
+        rows = q("SELECT display_name n, balance_coin v FROM users ORDER BY balance_coin DESC LIMIT 10"); title, unit = "ПО RUBIN", "RUBIN"
     elif kind == "rbp":
         rows = q("SELECT display_name n, balance_point v FROM users ORDER BY balance_point DESC LIMIT 10"); title, unit = "ПО RBP", "RBP"
     elif kind == "games":
@@ -2727,17 +2748,17 @@ async def v_bank(uid: int, private: bool):
 
 def bank_move(uid: int, amount: int, deposit: bool) -> str:
     if amount < 100:
-        return "Минимальная сумма — 100 RCOIN"
+        return "Минимальная сумма — 100 RUBIN"
     u = get_user(uid)
     if deposit:
         if u["bank_balance"] + amount > u["bank_limit"]:
             return f"Превышен лимит банка. Можно положить ещё {fmt(u['bank_limit'] - u['bank_balance'])}"
         if x("UPDATE users SET balance_coin=balance_coin-?, bank_balance=bank_balance+? WHERE user_id=? AND balance_coin>=?", (amount, amount, uid, amount))[0] != 1:
-            return "Недостаточно RCOIN на балансе"
-        return f"✅ Положено в банк: {fmt(amount)} RCOIN"
+            return "Недостаточно RUBIN на балансе"
+        return f"✅ Положено в банк: {fmt(amount)} RUBIN"
     if x("UPDATE users SET balance_coin=balance_coin+?, bank_balance=bank_balance-? WHERE user_id=? AND bank_balance>=?", (amount, amount, uid, amount))[0] != 1:
         return "Недостаточно средств в банке"
-    return f"✅ Снято с банка: {fmt(amount)} RCOIN"
+    return f"✅ Снято с банка: {fmt(amount)} RUBIN"
 
 
 reg_view("bank", "банк-меню")
@@ -2765,7 +2786,7 @@ async def cb_bank(cb: CallbackQuery, state: FSMContext):
         return await ans(cb, "Максимальный лимит достигнут", True)
     cost = max(u["bank_limit"] // 10, 100000)
     if not spend(u["user_id"], cost):
-        return await ans(cb, f"Нужно {fmt(cost)} RCOIN", True)
+        return await ans(cb, f"Нужно {fmt(cost)} RUBIN", True)
     update_user(u["user_id"], bank_limit=u["bank_limit"] + 500_000_000)
     await ans(cb, "Лимит повышен на 500 000 000", True)
     t, k = await v_bank(u["user_id"], True)
@@ -2786,20 +2807,20 @@ async def f_bank_w(m: Message, state: FSMContext, d, txt):
     await state.clear()
 
 
-# ============================ ОБМЕН RCOIN <-> RBP ============================
+# ============================ ОБМЕН RUBIN <-> RBP ============================
 @dp.message(P("обмен"))
 async def cmd_exchange(message: Message):
     u = get_user(message.from_user.id)
-    await message.reply(f"{E('diamond')} <b>ОБМЕН ВАЛЮТ</b>\n\n{E('balance')} RCOIN: {fmt(u['balance_coin'])}\n{E('diamond')} RBP: {fmt(u['balance_point'])}\n\n"
-                        "📊 Покупка: 100 000 RCOIN = 1 RBP\n📊 Продажа: 1 RBP = 50 000 RCOIN",
-                        reply_markup=kb([btn("RCOIN → RBP", "ex:buy", "diamond")], [btn("RBP → RCOIN", "ex:sell", "diamond")]))
+    await message.reply(f"{E('diamond')} <b>ОБМЕН ВАЛЮТ</b>\n\n{E('balance')} RUBIN: {fmt(u['balance_coin'])}\n{E('diamond')} RBP: {fmt(u['balance_point'])}\n\n"
+                        "📊 Покупка: 100 000 RUBIN = 1 RBP\n📊 Продажа: 1 RBP = 50 000 RUBIN",
+                        reply_markup=kb([btn("RUBIN → RBP", "ex:buy", "diamond")], [btn("RBP → RUBIN", "ex:sell", "diamond")]))
 
 
 @dp.callback_query(F.data.startswith("ex:"))
 async def cb_exchange(cb: CallbackQuery, state: FSMContext):
     buy = cb.data.endswith("buy")
     await ask(cb, state, "ex_buy" if buy else "ex_sell",
-              "Сколько RBP купить? (по 100 000 RCOIN)" if buy else "Сколько RBP продать? (по 50 000 RCOIN)")
+              "Сколько RBP купить? (по 100 000 RUBIN)" if buy else "Сколько RBP продать? (по 50 000 RUBIN)")
 
 
 @flow("ex_buy")
@@ -2808,10 +2829,10 @@ async def f_ex_buy(m: Message, state: FSMContext, d, txt):
         return await m.reply("Введи целое число RBP.")
     n = int(txt)
     if not spend(m.from_user.id, n * 100000):
-        return await m.reply(f"Нужно {fmt(n * 100000)} RCOIN")
+        return await m.reply(f"Нужно {fmt(n * 100000)} RUBIN")
     x("UPDATE users SET balance_point=balance_point+? WHERE user_id=?", (n, m.from_user.id))
     await state.clear()
-    await m.reply(f"{E('diamond')} Куплено <b>{n}</b> RBP за {fmt(n * 100000)} RCOIN")
+    await m.reply(f"{E('diamond')} Куплено <b>{n}</b> RBP за {fmt(n * 100000)} RUBIN")
 
 
 @flow("ex_sell")
@@ -2823,7 +2844,7 @@ async def f_ex_sell(m: Message, state: FSMContext, d, txt):
         return await m.reply("Недостаточно RBP")
     add_coin(m.from_user.id, n * 50000)
     await state.clear()
-    await m.reply(f"{E('diamond')} Продано <b>{n}</b> RBP, получено {fmt(n * 50000)} RCOIN")
+    await m.reply(f"{E('diamond')} Продано <b>{n}</b> RBP, получено {fmt(n * 50000)} RUBIN")
 
 
 # ============================ ПЕРЕВОДЫ ============================
@@ -2843,8 +2864,6 @@ async def cmd_give(message: Message):
     amount = parse_amount(p[1], u["balance_coin"])
     if amount < 1:
         return await message.reply(f"{E('lock')} Неверная сумма.")
-    if amount > MAX_TRANSFER:
-        return await message.reply(f"{E('lock')} Максимальный перевод — <b>{fmt(MAX_TRANSFER)}</b> RCOIN.")
     reply_mode = bool(message.reply_to_message)
     target = resolve_target(message, None if (len(p) >= 3 and not reply_mode) else None) if reply_mode else find_user(p[2]) if len(p) >= 3 else None
     comment = (p[2] if reply_mode and len(p) >= 3 else (p[3] if len(p) >= 4 else ""))
@@ -2854,15 +2873,15 @@ async def cmd_give(message: Message):
         return await message.reply(f"{E('lock')} Нельзя перевести самому себе.")
     commission = amount * TRANSFER_COMMISSION // 100
     if not spend(u["user_id"], amount + commission):
-        return await message.reply(f"{E('lock')} <b>Недостаточно RCOIN!</b>\nНужно: {fmt(amount + commission)} (сумма {fmt(amount)} + комиссия {fmt(commission)})")
+        return await message.reply(f"{E('lock')} <b>Недостаточно RUBIN!</b>\nНужно: {fmt(amount + commission)} (сумма {fmt(amount)} + комиссия {fmt(commission)})")
     add_coin(target["user_id"], amount)
     treasury_add(commission)
     x("INSERT INTO transfer_history(from_user_id,to_user_id,amount,created_at,comment) VALUES(?,?,?,?,?)", (u["user_id"], target["user_id"], amount, now(), comment[:100]))
-    t = box(f"{E('balance')} <b>Перевод RCOIN</b>", f"👤 От: {uname(u, False)}", f"👤 Кому: {uname(target, False)}",
+    t = box(f"{E('balance')} <b>Перевод RUBIN</b>", f"👤 От: {uname(u, False)}", f"👤 Кому: {uname(target, False)}",
             f"💵 Сумма: {fmt(amount)}", f"💸 Комиссия ({TRANSFER_COMMISSION}%): {fmt(commission)}" + (f"\n📝 {esc(comment)}" if comment else ""))
     await message.reply(t)
     try:
-        await bot.send_message(target["user_id"], box(f"{E('balance')} <b>Тебе пришёл перевод!</b>", f"От: {uname(u, False)}", f"+{fmt(amount)} RCOIN"))
+        await bot.send_message(target["user_id"], box(f"{E('balance')} <b>Тебе пришёл перевод!</b>", f"От: {uname(u, False)}", f"+{fmt(amount)} RUBIN"))
     except Exception:
         pass
 
@@ -2896,7 +2915,7 @@ async def v_treasury(uid: int, private: bool):
     st = tset_get()
     chats = tset_chats()
     t = (f"{E('treasury')} <b>КАЗНА</b>\n\n"
-         f"💰 RCOIN: <b>{fmt(treasury_get())}</b>\n\n"
+         f"💰 RUBIN: <b>{fmt(treasury_get())}</b>\n\n"
          f"⚙️ Авточеки: пятница {'вкл' if int(st.get('auto_fri') or 0) else 'выкл'} · "
          f"суббота {'вкл' if int(st.get('auto_sat') or 0) else 'выкл'}\n"
          f"💵 Суммы: {fmt(st.get('fri_amount') or 0)} / {fmt(st.get('sat_amount') or 0)}\n"
@@ -2956,7 +2975,7 @@ async def cb_treasury(cb: CallbackQuery, state: FSMContext):
     parts = cb.data.split(":")
     act = parts[1]
     if act in ("d", "w"):
-        return await ask(cb, state, "tr_d" if act == "d" else "tr_w", "Введи сумму RCOIN (1к, 1кк):")
+        return await ask(cb, state, "tr_d" if act == "d" else "tr_w", "Введи сумму RUBIN (1к, 1кк):")
     if act == "home":
         t, k = await v_treasury(u["user_id"], True)
         await safe_edit(cb, t, k)
@@ -2982,7 +3001,7 @@ async def cb_treasury(cb: CallbackQuery, state: FSMContext):
     if act == "a" and len(parts) > 2 and parts[2] in ("fri", "sat", "daily"):
         if parts[2] == "daily":
             return await ask(cb, state, "tr_ad", "Введи сумму ежедневного чека:")
-        return await ask(cb, state, "tr_af" if parts[2] == "fri" else "tr_as", "Введи сумму RCOIN:")
+        return await ask(cb, state, "tr_af" if parts[2] == "fri" else "tr_as", "Введи сумму RUBIN:")
     if act == "slots":
         return await ask(cb, state, "tr_slots", "Сколько активаций в одном чеке?")
     if act == "run" and len(parts) > 2 and parts[2] in ("fri", "sat"):
@@ -2995,7 +3014,7 @@ async def cb_treasury(cb: CallbackQuery, state: FSMContext):
 async def f_tr_d(m: Message, state: FSMContext, d, txt):
     n = parse_amount(txt, get_user(m.from_user.id)["balance_coin"])
     if n <= 0 or not spend(m.from_user.id, n):
-        return await m.reply("Недостаточно RCOIN или неверная сумма.")
+        return await m.reply("Недостаточно RUBIN или неверная сумма.")
     treasury_add(n)
     await state.clear()
     await m.reply(f"✅ В казну внесено {fmt(n)}. В казне: {fmt(treasury_get())}")
@@ -3059,6 +3078,7 @@ async def f_tr_chats(m: Message, state: FSMContext, d, txt):
 
 
 # ============================ ЧЕКИ ============================
+@dp.message(P("чек"))
 async def cmd_check_book(message: Message):
     t, k = await v_checks(message.from_user.id, True)
     await message.reply(t, reply_markup=k)
@@ -3077,10 +3097,10 @@ async def inline_checks(query: InlineQuery):
         if amount > 0:
             results.append(InlineQueryResultArticle(
                 id=f"check:{amount}",
-                title=f"Чек на {fmt(amount)} RCOIN",
-                description=f"Создать чек на {fmt(amount)} RCOIN · баланс {fmt(u['balance_coin'])}",
+                title=f"Чек на {fmt(amount)} RUBIN",
+                description=f"Создать чек на {fmt(amount)} RUBIN · баланс {fmt(u['balance_coin'])}",
                 input_message_content=InputTextMessageContent(
-                    message_text=f"{E('check')} <b>Чек на {fmt(amount)} RCOIN</b>\n"
+                    message_text=f"{E('check')} <b>Чек на {fmt(amount)} RUBIN</b>\n"
                                  "Нажми кнопку, чтобы создать чек.",
                     parse_mode=ParseMode.HTML),
                 reply_markup=kb([btn(f"Создать чек · {fmt(amount)}", f"ck:inl:{amount}",
@@ -3097,14 +3117,14 @@ async def inline_checks(query: InlineQuery):
             ))
     else:
         rows = q("SELECT user_id,display_name,username,balance_coin FROM users ORDER BY balance_coin DESC LIMIT 10")
-        lines = [f"{E('win')} <b>ТОП RCOIN</b>"]
+        lines = [f"{E('win')} <b>ТОП RUBIN</b>"]
         for i, r in enumerate(rows, 1):
             name = r.get("display_name") or r.get("username") or str(r.get("user_id") or "")
-            lines.append(f"{i}. {esc(str(name))} — <b>{fmt(r['balance_coin'])}</b> RCOIN")
+            lines.append(f"{i}. {esc(str(name))} — <b>{fmt(r['balance_coin'])}</b> RUBIN")
         text = "\n".join(lines) if rows else "Пока нет игроков."
         results.append(InlineQueryResultArticle(
             id="top",
-            title="Топ RCOIN",
+            title="Топ RUBIN",
             description="Топ-10 игроков по балансу",
             input_message_content=InputTextMessageContent(message_text=text, parse_mode=ParseMode.HTML),
         ))
@@ -3131,11 +3151,11 @@ async def cb_checks(cb: CallbackQuery, state: FSMContext):
         if amount <= 0:
             return await ans(cb, "Неверная сумма", True)
         if not spend(uid, amount):
-            return await ans(cb, "Недостаточно RCOIN", True)
+            return await ans(cb, "Недостаточно RUBIN", True)
         cid = gen_code()
         x("INSERT INTO checks(check_id,owner_id,amount,max_activations,description,created_at) VALUES(?,?,?,?,?,?)",
           (cid, uid, amount, 1, "Инлайн-чек", now()))
-        text = box(f"{E('check')} <b>Чек создан!</b>", f"💰 {fmt(amount)} RCOIN",
+        text = box(f"{E('check')} <b>Чек создан!</b>", f"💰 {fmt(amount)} RUBIN",
                    "Отправь ссылку тому, кому хочешь передать чек.")
         markup = kb([btn(f"Забрать {fmt(amount)}", url=deeplink("check_" + cid), icon="check")])
         if getattr(cb, "inline_message_id", None):
@@ -3149,7 +3169,7 @@ async def cb_checks(cb: CallbackQuery, state: FSMContext):
             await safe_edit(cb, text, markup)
         return await ans(cb, "Чек создан", True)
     if act == "new":
-        return await ask(cb, state, "ck_amount", "Сумма RCOIN <b>на одну активацию</b>:")
+        return await ask(cb, state, "ck_amount", "Сумма RUBIN <b>на одну активацию</b>:")
     if act == "my":
         rows = q("SELECT * FROM checks WHERE owner_id=? AND is_active=1 ORDER BY created_at DESC LIMIT 10", (uid,))
         if not rows:
@@ -3181,7 +3201,7 @@ async def cb_checks(cb: CallbackQuery, state: FSMContext):
         rest = (ck["max_activations"] - ck["activations"]) * ck["amount"]
         if x("UPDATE checks SET is_active=0 WHERE check_id=? AND is_active=1", (ck["check_id"],))[0] == 1:
             add_coin(uid, rest)
-            await ans(cb, f"Чек удалён, возвращено {fmt(rest)} RCOIN", True)
+            await ans(cb, f"Чек удалён, возвращено {fmt(rest)} RUBIN", True)
         await cb_checks(cb.model_copy(update={"data": "ck:my"}), state)
 
 
@@ -3200,11 +3220,11 @@ async def f_ck_acts(m: Message, state: FSMContext, d, txt):
     acts, amt = int(txt), d["amount"]
     if not spend(m.from_user.id, amt * acts):
         await state.clear()
-        return await m.reply(f"{E('lock')} Нужно {fmt(amt * acts)} RCOIN.")
+        return await m.reply(f"{E('lock')} Нужно {fmt(amt * acts)} RUBIN.")
     cid = gen_code()
     x("INSERT INTO checks(check_id,owner_id,amount,max_activations,created_at) VALUES(?,?,?,?,?)", (cid, m.from_user.id, amt, acts, now()))
     await state.clear()
-    await m.reply(box(f"{E('check')} <b>Чек создан!</b>", f"🆔 <code>{cid}</code>", f"💰 {fmt(amt)} × {acts} = {fmt(amt * acts)} RCOIN",
+    await m.reply(box(f"{E('check')} <b>Чек создан!</b>", f"🆔 <code>{cid}</code>", f"💰 {fmt(amt)} × {acts} = {fmt(amt * acts)} RUBIN",
                       f"🔗 <code>{deeplink('check_' + cid)}</code>"))
 
 
@@ -3242,7 +3262,7 @@ async def claim_check(message: Message, cid: str):
     uid = message.from_user.id
     try:
         x("INSERT INTO check_activations(check_id,user_id,activated_at) VALUES(?,?,?)", (cid, uid, now()))
-    except (sqlite3.IntegrityError, _PG_INTEGRITY):
+    except (sqlite3.IntegrityError, psycopg2.IntegrityError):
         return await message.reply(f"{E('lock')} Ты уже активировал этот чек.")
     ok = x("UPDATE checks SET activations=activations+1 WHERE check_id=? AND is_active=1 AND activations<max_activations", (cid,))[0]
     if not ok:
@@ -3252,7 +3272,7 @@ async def claim_check(message: Message, cid: str):
     if ck["activations"] >= ck["max_activations"]:
         x("UPDATE checks SET is_active=0 WHERE check_id=?", (cid,))
     add_coin(uid, ck["amount"])
-    await message.reply(box(f"{E('check')} <b>ЧЕК АКТИВИРОВАН!</b>", f"💰 Получено: <b>+{fmt(ck['amount'])}</b> RCOIN"))
+    await message.reply(box(f"{E('check')} <b>ЧЕК АКТИВИРОВАН!</b>", f"💰 Получено: <b>+{fmt(ck['amount'])}</b> RUBIN"))
     if ck["owner_id"]:
         try:
             await bot.send_message(ck["owner_id"], f"{E('check')} Чек <code>{cid}</code> активирован ({ck['activations']}/{ck['max_activations']}) — {uname(get_user(uid), False)}")
@@ -3286,7 +3306,7 @@ async def do_promo(message: Message, code: str):
         return await message.reply(f"{E('lock')} Промокод исчерпан.")
     x("INSERT INTO promo_uses(user_id,promo_id,used_at) VALUES(?,?,?)", (uid, pr["id"], now()))
     add_coin(uid, pr["reward"])
-    await message.reply(box(f"{E('donate')} <b>Промокод активирован!</b>", f"💰 +{fmt(pr['reward'])} RCOIN"))
+    await message.reply(box(f"{E('donate')} <b>Промокод активирован!</b>", f"💰 +{fmt(pr['reward'])} RUBIN"))
 
 
 @dp.message(P("промо"))
@@ -3307,9 +3327,9 @@ async def cmd_promo_create(message: Message):
     lim = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
     try:
         x("INSERT INTO promo_codes(code,reward,max_uses,created_by,created_at) VALUES(?,?,?,?,?)", (p[1].upper(), parse_amount(p[2]), lim, message.from_user.id, now()))
-    except (sqlite3.IntegrityError, _PG_INTEGRITY):
+    except (sqlite3.IntegrityError, psycopg2.IntegrityError):
         return await message.reply("Такой код уже есть.")
-    await message.reply(f"✅ Промокод <code>{esc(p[1].upper())}</code>: {fmt(parse_amount(p[2]))} RCOIN, лимит {lim or '∞'}\n🔗 <code>{deeplink('promo_' + p[1].upper())}</code>")
+    await message.reply(f"✅ Промокод <code>{esc(p[1].upper())}</code>: {fmt(parse_amount(p[2]))} RUBIN, лимит {lim or '∞'}\n🔗 <code>{deeplink('promo_' + p[1].upper())}</code>")
 
 
 # ============================ РЕФЕРАЛЫ ============================
@@ -3320,7 +3340,7 @@ async def v_refs(uid: int, private: bool):
     avail = u["referral_earnings"] - u["referral_withdrawn"]
     t = (f"{E('referral')} <b>Реферальная система</b>\n\n👥 Приглашено: {n}\n💰 Заработано: {fmt(u['referral_earnings'])}\n"
          f"💸 Выведено: {fmt(u['referral_withdrawn'])}\n📊 Доступно: <b>{fmt(avail)}</b>\n\n"
-         f"За каждого друга +25 000 RCOIN и {REF_PERCENT}% от его ставок.\n🔗 Твоя ссылка:\n<code>{deeplink(u['referral_code'])}</code>")
+         f"За каждого друга +25 000 RUBIN и {REF_PERCENT}% от его ставок.\n🔗 Твоя ссылка:\n<code>{deeplink(u['referral_code'])}</code>")
     return t, kb([btn("Вывести всё", "ref:out", "balance")], [btn("Назад", "menu:profile", "door")])
 
 
@@ -3336,7 +3356,7 @@ async def cb_ref_out(cb: CallbackQuery):
     if x("UPDATE users SET referral_withdrawn=referral_withdrawn+?, balance_coin=balance_coin+? WHERE user_id=? AND referral_earnings-referral_withdrawn>=?",
          (avail, avail, u["user_id"], avail))[0] != 1:
         return await ans(cb)
-    await ans(cb, f"+{fmt(avail)} RCOIN", True)
+    await ans(cb, f"+{fmt(avail)} RUBIN", True)
     t, k = await v_refs(u["user_id"], True)
     await safe_edit(cb, t, k)
 
@@ -3349,7 +3369,7 @@ async def cmd_ref_out(message: Message):
         return await message.reply("Нечего выводить.")
     if x("UPDATE users SET referral_withdrawn=referral_withdrawn+?, balance_coin=balance_coin+? WHERE user_id=? AND referral_earnings-referral_withdrawn>=?",
          (avail, avail, u["user_id"], avail))[0] == 1:
-        await message.reply(f"{E('check')} Выведено {fmt(avail)} RCOIN.")
+        await message.reply(f"{E('check')} Выведено {fmt(avail)} RUBIN.")
 
 
 # ============================ ПРОФИЛЬ: ник, о себе, юзернейм ============================
@@ -3357,12 +3377,12 @@ async def cmd_ref_out(message: Message):
 async def cmd_rename(message: Message):
     p = message.text.split(maxsplit=2)
     if len(p) < 3 or p[1].lower() != "ник":
-        return await message.reply("Формат: <code>сменить ник НовоеИмя</code> (150 000 RCOIN)")
+        return await message.reply("Формат: <code>сменить ник НовоеИмя</code> (150 000 RUBIN)")
     name = p[2].strip()
     if not 2 <= len(name) <= 30:
         return await message.reply("Имя от 2 до 30 символов.")
     if not spend(message.from_user.id, 150000):
-        return await message.reply(f"{E('lock')} Нужно 150 000 RCOIN.")
+        return await message.reply(f"{E('lock')} Нужно 150 000 RUBIN.")
     update_user(message.from_user.id, display_name=name)
     await message.reply(f"{E('check')} Имя изменено на <b>{esc(name)}</b>")
 
@@ -3387,7 +3407,7 @@ async def cmd_about_me(message: Message):
 
 
 async def cmd_about(message: Message):
-    await message.reply(f"{E('games')} <b>О RCOIN·BOT</b>\n\nИгровой бот: 18 игр, NFT-маркет и коллекционные подарки, склад, зимний ивент, "
+    await message.reply(f"{E('games')} <b>О RUBIN·BOT</b>\n\nИгровой бот: 18 игр, NFT-маркет и коллекционные подарки, склад, зимний ивент, "
                         "ежедневный бонус 5×5, банк, чеки, промокоды, рефералы, авто-чеки из казны, веб-апп с ареной.\n\n"
                         f"📢 {esc(REQUIRED_CHANNEL)} · 💬 {esc(REQUIRED_CHAT)}")
 
@@ -3396,27 +3416,29 @@ async def cmd_about(message: Message):
 async def cmd_buy_username(message: Message):
     p = message.text.split()
     if len(p) < 2:
-        return await message.reply("Формат: <code>+юзер @ник</code> (100 000 000 RCOIN)")
+        return await message.reply("Формат: <code>+юзер @ник</code> (100 000 000 RUBIN)")
     name = p[1].lstrip("@")
     if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", name):
         return await message.reply("Ник: 3-20 символов, латиница, цифры и _")
     if q("SELECT 1 FROM users WHERE lower(custom_username)=?", (name.lower(),), one=True):
         return await message.reply("Этот юзернейм уже занят.")
     if not spend(message.from_user.id, 100_000_000):
-        return await message.reply(f"{E('lock')} Нужно 100 000 000 RCOIN.")
+        return await message.reply(f"{E('lock')} Нужно 100 000 000 RUBIN.")
     treasury_add(100_000_000)
     update_user(message.from_user.id, custom_username=name)
     await message.reply(box(f"{E('nft')} <b>ЮЗЕРНЕЙМ КУПЛЕН!</b>", f"🔹 @{esc(name)}"))
 
 
 # ============================ ДОНАТ (Telegram Stars) ============================
-async def cmd_donate_old(message: Message):
+@dp.message(P("донат"))
+async def cmd_donate(message: Message):
     u = get_user(message.from_user.id)
     await message.reply(f"{E('donate')} <b>Пополнение RBP</b>\n\n{E('diamond')} Твой баланс: {fmt(u['balance_point'])} RBP\n1 ⭐ Telegram Stars = 5 RBP",
                         reply_markup=kb([btn("Пополнить звёздами", "don:stars", "star")]))
 
 
-async def cb_don_old(cb: CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data == "don:stars")
+async def cb_don(cb: CallbackQuery, state: FSMContext):
     await ask(cb, state, "stars", "Сколько звёзд ⭐ потратить? (1 ⭐ = 5 RBP)")
 
 
@@ -3440,7 +3462,8 @@ async def on_pre_checkout(q_: PreCheckoutQuery):
     await q_.answer(ok=True)
 
 
-async def on_paid_old(message: Message):
+@dp.message(F.successful_payment)
+async def on_paid(message: Message):
     sp = message.successful_payment
     if kv_get("pay:" + sp.telegram_payment_charge_id):
         return
@@ -3455,7 +3478,7 @@ async def on_paid_old(message: Message):
 async def v_earn(uid: int, private: bool):
     ads = q("SELECT * FROM ads WHERE status='active' AND current_subs<target_subs")
     rows = []
-    lines = [f"{E('balance')} <b>ЗАРАБОТАЙ RCOIN</b>\n", "• Ежедневный бонус 5×5 • Ивенты (склад, босс, колесо) • Квесты • Бонус раз в час • Барабан раз в сутки\n"]
+    lines = [f"{E('balance')} <b>ЗАРАБОТАЙ RUBIN</b>\n", "• Ежедневный бонус 5×5 • Ивенты (склад, босс, колесо) • Квесты • Бонус раз в час • Барабан раз в сутки\n"]
     if ads:
         lines.append("📢 <b>Подпишись на каналы:</b>")
     for a in ads:
@@ -3493,12 +3516,12 @@ async def cb_ads(cb: CallbackQuery, state: FSMContext):
         return await ans(cb, f"Сначала подпишись на {ad['channel_link']}", True)
     try:
         x("INSERT INTO subscriptions(user_id,ad_id,claimed,claimed_at) VALUES(?,?,1,?)", (uid, ad["id"], now()))
-    except (sqlite3.IntegrityError, _PG_INTEGRITY):
+    except (sqlite3.IntegrityError, psycopg2.IntegrityError):
         return await ans(cb, "Награда уже получена", True)
     add_coin(uid, ad["price_per_sub"])
     x("UPDATE ads SET current_subs=current_subs+1 WHERE id=?", (ad["id"],))
     x("UPDATE ads SET status='completed' WHERE id=? AND current_subs>=target_subs", (ad["id"],))
-    await ans(cb, f"+{fmt(ad['price_per_sub'])} RCOIN!", True)
+    await ans(cb, f"+{fmt(ad['price_per_sub'])} RUBIN!", True)
     t, k = await v_earn(uid, True)
     await safe_edit(cb, t, k)
 
@@ -3507,7 +3530,7 @@ async def cb_ads(cb: CallbackQuery, state: FSMContext):
 async def f_ad_ch(m: Message, state: FSMContext, d, txt):
     if not txt.startswith("@"):
         return await m.reply("Введи @username канала.")
-    await step(m, state, "ad_price", "Награда за подписку (RCOIN):", channel=txt)
+    await step(m, state, "ad_price", "Награда за подписку (RUBIN):", channel=txt)
 
 
 @flow("ad_price")
@@ -3526,11 +3549,11 @@ async def f_ad_subs(m: Message, state: FSMContext, d, txt):
     total = subs * d["price"]
     if not spend(m.from_user.id, total):
         await state.clear()
-        return await m.reply(f"Нужно {fmt(total)} RCOIN.")
+        return await m.reply(f"Нужно {fmt(total)} RUBIN.")
     aid = x("INSERT INTO ads(owner_id,channel_link,price_per_sub,target_subs,paid_points,created_at) VALUES(?,?,?,?,?,?)",
             (m.from_user.id, d["channel"], d["price"], subs, total, now()))[1]
     await state.clear()
-    await m.reply(f"{E('check')} Реклама #{aid} создана: {esc(d['channel'])}, {fmt(d['price'])} × {subs} = {fmt(total)} RCOIN.")
+    await m.reply(f"{E('check')} Реклама #{aid} создана: {esc(d['channel'])}, {fmt(d['price'])} × {subs} = {fmt(total)} RUBIN.")
 
 
 # ============================ ЕЖЕДНЕВНЫЙ БОНУС 5×5 ============================
@@ -3641,7 +3664,7 @@ async def cb_db5(cb: CallbackQuery):
     pot = q("SELECT pot FROM daily5 WHERE user_id=? AND day=?", (uid, today()), one=True)["pot"]
     add_coin(uid, pot)
     row = q("SELECT * FROM daily5 WHERE user_id=? AND day=?", (uid, today()), one=True)
-    await safe_edit(cb, box(f"{E('win')} <b>Бонус 5×5 получен!</b>", f"💰 +{fmt(pot)} RCOIN", f"🔥 Серия: {row['streak']} дн. Завтра — {db5_cfg(row['streak'] + 1)[0]} ячеек!"),
+    await safe_edit(cb, box(f"{E('win')} <b>Бонус 5×5 получен!</b>", f"💰 +{fmt(pot)} RUBIN", f"🔥 Серия: {row['streak']} дн. Завтра — {db5_cfg(row['streak'] + 1)[0]} ячеек!"),
                     db5_kb(row))
 
 
@@ -3742,7 +3765,7 @@ def make_gift(owner: int, rarity: str, name: str = "Коллекционный �
         code = "GIFT-" + gen_code(10, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
         try:
             return x("INSERT INTO gifts(code,name,rarity,owner_id,created_at) VALUES(?,?,?,?,?)", (code, name, rarity, owner, now()))[1], code
-        except (sqlite3.IntegrityError, _PG_INTEGRITY):
+        except (sqlite3.IntegrityError, psycopg2.IntegrityError):
             continue
     raise RuntimeError("gift code collision")
 
@@ -3820,7 +3843,7 @@ def nft_card(n: dict) -> str:
     pin = ("\n📌 " + " · ".join(pins)) if pins else ""
     return (f"{nft_emoji(n['id'])} {RARITY_EMOJI.get(n['rarity'], '🟢')} <b>{esc(n['name'])}</b> <code>#{n['id']}</code>\n"
             f"✨ Редкость: {RARITY_NAME.get(n['rarity'], '—')}\n📊 Уровень: {n['level']}\n🎭 Модель: {esc(n['model'])}\n"
-            f"🖼 Фон: {esc(n['background'])}\n💰 Стоимость: <b>{nft_price_text(n)}</b>{'' if nft_is_infinite(n) else ' RCOIN'}{sale}\n📝 {esc(n['description'] or '—')}{pin}")
+            f"🖼 Фон: {esc(n['background'])}\n💰 Стоимость: <b>{nft_price_text(n)}</b>{'' if nft_is_infinite(n) else ' RUBIN'}{sale}\n📝 {esc(n['description'] or '—')}{pin}")
 
 
 def nft_upgrade_cost(n: dict) -> int:
@@ -3966,27 +3989,34 @@ async def cb_nft(cb: CallbackQuery, state: FSMContext):
     if act == "up":
         cost = nft_upgrade_cost(n)
         if not spend(uid, cost):
-            return await ans(cb, f"Нужно {fmt(cost)} RCOIN", True)
-        if "роликс" in str(n["name"]).lower():
-            model, bg, photo = "Космический", "Галактика", "🐧"
-        else:
-            model = random.choices(MODELS, weights=[w for _, _, w in MODELS])[0][0]
-            bg = random.choices(BGS, weights=[w for _, _, w in BGS])[0][0]
-            photo = random.choice(PHOTOS)
-        n2 = {**n, "model": model, "background": bg, "level": n["level"] + 1}
-        val = nft_value(n2)
-        x("UPDATE nft_items SET model=?, background=?, level=?, price=?, photo=? WHERE id=?", (model, bg, n2["level"], val, photo, n["id"]))
+            return await ans(cb, f"Нужно {fmt(cost)} RUBIN", True)
+        # Keep the original subject/photo; each level deterministically adds a richer finish.
+        old_level = int(n.get("level") or 1)
+        next_level = old_level + 1
+        model_names = [m[0] for m in MODELS]
+        bg_names = [b[0] for b in BGS]
+        model = model_names[min(len(model_names)-1, max(0, next_level // 2))]
+        bg = bg_names[min(len(bg_names)-1, max(0, next_level // 2))]
+        n2 = {**n, "model": model, "background": bg, "level": next_level}
+        val = max(int(n.get("price") or 0), int(nft_value(n2)))
+        x("UPDATE nft_items SET model=?, background=?, level=?, price=? WHERE id=?", (model, bg, next_level, val, n["id"]))
         n = q("SELECT * FROM nft_items WHERE id=?", (n["id"],), one=True)
-        await safe_edit(cb, box("⚡ <b>NFT УЛУЧШЕН!</b>", nft_card(n)), kb([btn("Ещё раз", f"nft:v:{nid}")], [btn("К списку", "inv:nfts:0")]))
+        try:
+            art = png_nft(int(n["id"]), n["name"], n.get("photo", ""), n.get("model", ""), n.get("background", ""), n.get("rarity", "common"), int(n.get("level", 1)))
+            kv_set(f"nftpng:{nid}", base64.b64encode(art).decode("ascii"))
+            kv_set(f"nftsvg:{nid}", "")
+        except Exception:
+            log.exception("NFT artwork regeneration failed for #%s", nid)
+        await safe_edit(cb, box("⚡ <b>NFT УЛУЧШЕН!</b>", f"Уровень: <b>{old_level} → {next_level}</b>", "Внешний вид и стоимость обновлены.", nft_card(n)), kb([btn("Ещё раз", f"nft:v:{nid}")], [btn("К списку", "inv:nfts:0")]))
         return await ans(cb, "⚡ Улучшено!")
     if act == "us":
         x("UPDATE nft_items SET for_sale=0, sale_price=0 WHERE id=? AND owner_id=?", (n["id"], uid))
         n = q("SELECT * FROM nft_items WHERE id=?", (n["id"],), one=True)
         return await cb_nft(cb.model_copy(update={"data": f"nft:v:{nid}"}), state)
-    prompts = {"rn": ("nft_rn", "Новое название NFT (до 30 символов). Стоимость 50 000 RCOIN:"),
-               "ph": ("nft_ph", "Отправь один эмодзи для фото NFT. Стоимость 50 000 RCOIN:"),
+    prompts = {"rn": ("nft_rn", "Новое название NFT (до 30 символов). Стоимость 50 000 RUBIN:"),
+               "ph": ("nft_ph", "Отправь один эмодзи для фото NFT. Стоимость 50 000 RUBIN:"),
                "tr": ("nft_tr", "Кому передать? Введи @юзернейм или ID игрока:"),
-               "sl": ("nft_sl", f"За сколько RCOIN продать? (оценка {nft_price_text(n)}). Налог 5%:")}
+               "sl": ("nft_sl", f"За сколько RUBIN продать? (оценка {nft_price_text(n)}). Налог 5%:")}
     kind, text = prompts[act]
     await ask(cb, state, kind, text, nid=n["id"])
 
@@ -3997,7 +4027,7 @@ async def f_nft_rn(m: Message, state: FSMContext, d, txt):
         return await m.reply("Название от 2 до 30 символов.")
     if not q("SELECT 1 FROM nft_items WHERE id=? AND owner_id=?", (d["nid"], m.from_user.id), one=True) or not spend(m.from_user.id, 50000):
         await state.clear()
-        return await m.reply("Нужно 50 000 RCOIN (или NFT не твой).")
+        return await m.reply("Нужно 50 000 RUBIN (или NFT не твой).")
     x("UPDATE nft_items SET name=? WHERE id=?", (txt, d["nid"]))
     await state.clear()
     await m.reply(f"✅ Название изменено на <b>{esc(txt)}</b>")
@@ -4009,7 +4039,7 @@ async def f_nft_ph(m: Message, state: FSMContext, d, txt):
         return await m.reply("Отправь один эмодзи.")
     if not q("SELECT 1 FROM nft_items WHERE id=? AND owner_id=?", (d["nid"], m.from_user.id), one=True) or not spend(m.from_user.id, 50000):
         await state.clear()
-        return await m.reply("Нужно 50 000 RCOIN (или NFT не твой).")
+        return await m.reply("Нужно 50 000 RUBIN (или NFT не твой).")
     x("UPDATE nft_items SET photo=? WHERE id=?", (txt, d["nid"]))
     await state.clear()
     await m.reply(f"✅ Фото теперь {esc(txt)}")
@@ -4052,7 +4082,7 @@ async def f_nft_sl(m: Message, state: FSMContext, d, txt):
         await state.clear()
         return await m.reply("Не удалось выставить NFT.")
     await state.clear()
-    await m.reply(f"🛒 NFT #{d['nid']} выставлен на маркет за <b>{fmt(price)}</b> RCOIN.")
+    await m.reply(f"🛒 NFT #{d['nid']} выставлен на маркет за <b>{fmt(price)}</b> RUBIN.")
 
 
 @dp.message(P("передать"))
@@ -4098,7 +4128,7 @@ async def cmd_gift(message: Message):
 async def v_market(uid: int, private: bool):
     u = get_user(uid)
     cnt = q("SELECT COUNT(*) n FROM nft_items WHERE owner_id=?", (uid,), one=True)["n"]
-    t = (f"{E('market')} <b>МАРКЕТ</b>\n\n{E('balance')} Баланс: {fmt(u['balance_coin'])} RCOIN\n{E('nft')} Твоих NFT: {cnt}\n\n"
+    t = (f"{E('market')} <b>МАРКЕТ</b>\n\n{E('balance')} Баланс: {fmt(u['balance_coin'])} RUBIN\n{E('nft')} Твоих NFT: {cnt}\n\n"
          "🎁 <b>Коллекционные боксы</b> — внутри случайный новогодний или обычный NFT. Покупаешь → бокс в складе → открываешь → "
          "улучшаешь (модель, фон, фото, название).\n🛍 <b>Маркет игроков</b> — покупай и продавай NFT.\n🧰 <b>Магазин штук</b> — антилудо, щит, билеты.\n\n"
          + "\n".join(f"{RARITY_EMOJI[r]} {RARITY_NAME[r]} — {fmt(RARITY_BASE[r])}" for r in RARITIES))
@@ -4121,8 +4151,8 @@ async def cb_market(cb: CallbackQuery, state: FSMContext):
         text = (f"🪙 <b>РОЛИКСЫ</b>\n\n"
                 f"Легендарный эксклюзив маркета. Всего в стоке: <b>{ROLLIX_TOTAL}</b>.\n"
                 f"Осталось: <b>{fmt(stock)}</b> шт.\n"
-                f"💰 Цена: <b>{fmt(ROLLIX_PRICE)}</b> RCOIN\n"
-                f"⚡ Улучшение: <b>{fmt(ROLLIX_PRICE)}</b> RCOIN\n\n"
+                f"💰 Цена: <b>{fmt(ROLLIX_PRICE)}</b> RUBIN\n"
+                f"⚡ Улучшение: <b>{fmt(ROLLIX_PRICE)}</b> RUBIN\n\n"
                 "Стальной корпус, золотой рифлёный безель и чёрный циферблат — премиальная модель с космическим свечением.")
         rows = []
         if stock > 0:
@@ -4142,7 +4172,7 @@ async def cb_market(cb: CallbackQuery, state: FSMContext):
         if q("SELECT 1 FROM nft_items WHERE owner_id=? AND name='Роликсы'", (uid,), one=True):
             return await ans(cb, "У тебя уже есть Роликсы", True)
         if not spend(uid, ROLLIX_PRICE):
-            return await ans(cb, f"Нужно {fmt(ROLLIX_PRICE)} RCOIN", True)
+            return await ans(cb, f"Нужно {fmt(ROLLIX_PRICE)} RUBIN", True)
         kv_set("rollix:stock", str(stock - 1))
         treasury_add(ROLLIX_PRICE // 10)
         nid = make_nft(uid, "Роликсы", "legendary", "🐧", "Эксклюзив маркета", ROLLIX_PRICE,
@@ -4167,7 +4197,7 @@ async def cb_market(cb: CallbackQuery, state: FSMContext):
         if r not in RARITY_BASE:
             return await ans(cb, "Нет такого бокса", True)
         if not spend(uid, RARITY_BASE[r]):
-            return await ans(cb, f"Нужно {fmt(RARITY_BASE[r])} RCOIN", True)
+            return await ans(cb, f"Нужно {fmt(RARITY_BASE[r])} RUBIN", True)
         treasury_add(RARITY_BASE[r] // 10)
         gid, code = make_gift(uid, r)
         await safe_edit(cb, box("🎁 <b>БОКС КУПЛЕН!</b>", f"{RARITY_EMOJI[r]} {RARITY_NAME[r]} бокс", f"Код: <code>{code}</code>", "Бокс лежит на складе."),
@@ -4203,7 +4233,7 @@ async def cb_market(cb: CallbackQuery, state: FSMContext):
             return await ans(cb, "Это твой NFT", True)
         price = n["sale_price"]
         if not spend(uid, price):
-            return await ans(cb, f"Нужно {fmt(price)} RCOIN", True)
+            return await ans(cb, f"Нужно {fmt(price)} RUBIN", True)
         if x("UPDATE nft_items SET owner_id=?, for_sale=0, sale_price=0 WHERE id=? AND for_sale=1 AND owner_id=?", (uid, n["id"], n["owner_id"]))[0] != 1:
             add_coin(uid, price)
             return await ans(cb, "Уже продано", True)
@@ -4223,20 +4253,20 @@ async def cb_market(cb: CallbackQuery, state: FSMContext):
              f"🏷 <b>Юзернейм</b> — <code>+юзер @ник</code> (100 000 000)")
         return await safe_edit(cb, t, kb([btn("🚫 Антилудо", "mk:anti"), btn("🛡 Щит", "mk:shield")], [btn("🎟 Билет", "mk:ticket")], [btn("Назад", "menu:market", "door")])) or await ans(cb)
     if act == "anti":
-        return await ask(cb, state, "antiludo", "Кому наложить антилудо? Введи @юзернейм или ID (100 000 RCOIN):")
+        return await ask(cb, state, "antiludo", "Кому наложить антилудо? Введи @юзернейм или ID (100 000 RUBIN):")
     if act == "shield":
         if not spend(uid, 150000):
-            return await ans(cb, "Нужно 150 000 RCOIN", True)
+            return await ans(cb, "Нужно 150 000 RUBIN", True)
         base = max(get_user(uid)["shield_until"], now())
         update_user(uid, shield_until=base + 3600)
         return await ans(cb, "🛡 Щит активен ещё час", True)
     if act == "ticket":
         if not spend(uid, 10000):
-            return await ans(cb, "Нужно 10 000 RCOIN", True)
+            return await ans(cb, "Нужно 10 000 RUBIN", True)
         mult = random.choices([0, 0.5, 1, 2, 5, 50], weights=[45, 20, 15, 12, 7.5, 0.5])[0]
         prize = int(10000 * mult)
         add_coin(uid, prize)
-        return await ans(cb, f"🎟 Выпало x{mult}: +{fmt(prize)} RCOIN", True)
+        return await ans(cb, f"🎟 Выпало x{mult}: +{fmt(prize)} RUBIN", True)
 
 
 def apply_antiludo(att: Dict[str, Any], target: Dict[str, Any]) -> str:
@@ -4245,10 +4275,10 @@ def apply_antiludo(att: Dict[str, Any], target: Dict[str, Any]) -> str:
     if target["shield_until"] > now():
         return f"🛡 У игрока щит ещё {dur(target['shield_until'] - now())}."
     if not spend(att["user_id"], 100_000):
-        return "Нужно 100 000 RCOIN."
+        return "Нужно 100 000 RUBIN."
     treasury_add(100_000)
     update_user(target["user_id"], antiludo_until=now() + 300)
-    return f"OK:🚫 <b>АНТИЛУДО!</b> Игрок <b>{uname(target, False)}</b> не сможет играть 5 минут. Списано 100 000 RCOIN."
+    return f"OK:🚫 <b>АНТИЛУДО!</b> Игрок <b>{uname(target, False)}</b> не сможет играть 5 минут. Списано 100 000 RUBIN."
 
 
 @flow("antiludo")
@@ -4271,7 +4301,7 @@ async def cmd_antiludo(message: Message):
     p = message.text.split()
     target = resolve_target(message, p[1] if len(p) > 1 else None)
     if not target:
-        return await message.reply(usage("Ответь на сообщение игрока: <code>/antiludo</code>\nили <code>антилудо @ник</code>\nСтоимость 100 000 RCOIN, блок игр на 5 минут."))
+        return await message.reply(usage("Ответь на сообщение игрока: <code>/antiludo</code>\nили <code>антилудо @ник</code>\nСтоимость 100 000 RUBIN, блок игр на 5 минут."))
     r = apply_antiludo(get_user(message.from_user.id), target)
     await message.reply(r[3:] if r.startswith("OK:") else f"{E('lock')} {r}")
     if r.startswith("OK:"):
@@ -4336,12 +4366,12 @@ async def boss_notify(payouts: Optional[List[Tuple[int, int]]]):
         return
     for uid, amt in payouts:
         try:
-            await bot.send_message(uid, f"🎅 <b>Санта побеждён!</b> Твоя доля награды: <b>+{fmt(amt)}</b> RCOIN")
+            await bot.send_message(uid, f"🎅 <b>Санта побеждён!</b> Твоя доля награды: <b>+{fmt(amt)}</b> RUBIN")
             await asyncio.sleep(0.06)
         except Exception:
             pass
     try:
-        await bot.send_message(ANNOUNCE_CHAT, f"🎅🎉 <b>Санта побеждён общими усилиями!</b> Награда {fmt(sum(a for _, a in payouts))} RCOIN разделена между участниками.")
+        await bot.send_message(ANNOUNCE_CHAT, f"🎅🎉 <b>Санта побеждён общими усилиями!</b> Награда {fmt(sum(a for _, a in payouts))} RUBIN разделена между участниками.")
     except Exception:
         pass
 
@@ -4351,7 +4381,7 @@ async def v_events(uid: int, private: bool):
     b = boss_state()
     pot = ev_pot()
     t = (f"{badge('ny')} <b>НОВОГОДНИЙ ИВЕНТ</b>\n\n"
-         f"{E('games')} <b>Новогодние игры</b> — 7 игр, джекпот <b>{fmt(pot)}</b> RCOIN\n"
+         f"{E('games')} <b>Новогодние игры</b> — 7 игр, джекпот <b>{fmt(pot)}</b> RUBIN\n"
          f"   <code>игра снежки 10000</code> или кнопка ниже\n\n"
          f"{E('diamond')} <b>Зимний склад</b> — {STASH_CELLS} ячейки в день, приз {fmt(STASH_MIN)}–{fmt(STASH_MAX)} + сувениры\n"
          f"{E('crash')} <b>Санта-босс</b> — {fmt(b['hp'])}/{fmt(b['max'])} HP\n<code>{bar(b['max'] - b['hp'], b['max'])}</code>\n"
@@ -4434,7 +4464,7 @@ def snowman_text(uid: int) -> str:
             lines.append(f"{medal} {esc(str(item['name'])[:24])} — <b>{fmt(item['snowmen'])}</b> ☃️ · {fmt(item['snowballs'])} ❄️")
     else:
         lines.append("Пока никто не начал марафон — стань первым!")
-    lines += ["", "🎁 В конце дня топ-3 получают награды из казны: случайно от 1 до 10 млрд RCOIN каждому (если в казне достаточно средств).", "⏱ Сбор снежков доступен раз в 20 секунд."]
+    lines += ["", "🎁 В конце дня топ-3 получают награды из казны: случайно от 1 до 10 млрд RUBIN каждому (если в казне достаточно средств).", "⏱ Сбор снежков доступен раз в 20 секунд."]
     return "\n".join(lines)
 
 
@@ -4553,8 +4583,8 @@ def ev_games_view(uid: int) -> Tuple[str, InlineKeyboardMarkup]:
     u = get_user(uid)
     pot = ev_pot()
     lines = [f"{badge('ny')} <b>НОВОГОДНИЕ ИГРЫ</b> {E('item_6')}",
-             f"<blockquote>{E('balance')} Баланс: <b>{fmt(u['balance_coin'])}</b> RCOIN\n"
-             f"{E('item_7')} Джекпот ивентов: <b>{fmt(pot)}</b> RCOIN\n"
+             f"<blockquote>{E('balance')} Баланс: <b>{fmt(u['balance_coin'])}</b> RUBIN\n"
+             f"{E('item_7')} Джекпот ивентов: <b>{fmt(pot)}</b> RUBIN\n"
              f"{E('snowflake')} Снежинки: <b>{fmt(u.get('ev_points') or 0)}</b></blockquote>", ""]
     for i, g in SNOW_GAMES.items():
         lines.append(f"{E('item_' + str(i))} <b>{g['name']}</b> — {g['desc']}\n"
@@ -4590,7 +4620,7 @@ async def cb_game_hint(cb: CallbackQuery, state: FSMContext):
                 "5 колонок, 9 уровней. Выбирай безопасную клетку и поднимайся выше.")
         return await ask(cb, state, "ev_bet",
                          f"❄️ <b>{name}</b>\n\n{desc}\n"
-                         f"Минимальная ставка: <b>{fmt(min_bet)}</b> RCOIN.\n\nВведи сумму ставки:",
+                         f"Минимальная ставка: <b>{fmt(min_bet)}</b> RUBIN.\n\nВведи сумму ставки:",
                          key=key)
     g = next((x for x in SNOW_GAMES.values() if x["key"] == key), None)
     if not g:
@@ -4598,7 +4628,7 @@ async def cb_game_hint(cb: CallbackQuery, state: FSMContext):
     idx = ev_game_index(key)
     await ask(cb, state, "ev_bet",
               f"{E('item_' + str(idx))} <b>{g['name']}</b>\n\n{g['desc']}\n"
-              f"Минимальная ставка: <b>{fmt(g['min'])}</b> RCOIN.\n\nВведи сумму ставки:",
+              f"Минимальная ставка: <b>{fmt(g['min'])}</b> RUBIN.\n\nВведи сумму ставки:",
               key=key)
 
 
@@ -4612,16 +4642,16 @@ async def cb_ny_badge(cb: CallbackQuery):
     if ok:
         give_badge(uid, "ny")
         return await safe_edit(cb, f"{badge('ny')} <b>Новогодняя галочка получена!</b>", kb([btn("К ивентам", "menu:events", "door")]))
-    raise_stars = f"Не хватает RCOIN — нужна {fmt(price)} или 5000 ⭐"
+    raise_stars = f"Не хватает RUBIN — нужна {fmt(price)} или 5000 ⭐"
     await ans(cb, raise_stars, True)
 
 
 def run_snow(uid: int, bet: int, key: str) -> str:
     g = next((x for x in SNOW_GAMES.values() if x["key"] == key), None)
     if not g or bet < g["min"]:
-        return f"Минимальная ставка {fmt(g['min'] if g else 0)} RCOIN"
+        return f"Минимальная ставка {fmt(g['min'] if g else 0)} RUBIN"
     if not spend(uid, bet):
-        return "Недостаточно RCOIN"
+        return "Недостаточно RUBIN"
     payout, detail = 0, ""
     if key == "snow":
         hits = sum(random.random() < (0.62 + 0.03 * bonus_mult(uid)) for _ in range(3))
@@ -4654,8 +4684,8 @@ def run_snow(uid: int, bet: int, key: str) -> str:
         ev_add_pot(bonus)
         detail += f"\n{E('item_7')} В джекпот ивентов ушло {fmt(bonus)}"
     bal = get_user(uid)["balance_coin"]
-    head = f"{E('win')} <b>ПОБЕДА!</b> +{fmt(payout)} RCOIN" if payout > 0 else f"{E('lose')} <b>Провал.</b>"
-    return f"{head}\n<blockquote>{detail}</blockquote>\n{E('balance')} Баланс: <b>{fmt(bal)}</b> RCOIN"
+    head = f"{E('win')} <b>ПОБЕДА!</b> +{fmt(payout)} RUBIN" if payout > 0 else f"{E('lose')} <b>Провал.</b>"
+    return f"{head}\n<blockquote>{detail}</blockquote>\n{E('balance')} Баланс: <b>{fmt(bal)}</b> RUBIN"
 
 
 # ---------- ледяной лабиринт ----------
@@ -4684,8 +4714,8 @@ def lab_text(sid: int, s: dict, extra: str = "") -> str:
     next_mult = LAB_MULTS[min(lvl, LAB_LEVELS - 1)]
     return (f"{E('item_8')} <b>ЛЕДЯНОЙ ЛАБИРИНТ</b>\n"
             f"<blockquote>{path}  <b>{lvl}/{LAB_LEVELS}</b>\n"
-            f"Ставка: <b>{fmt(bet)}</b> RCOIN\n"
-            f"Забрать сейчас: <b>{fmt(cash) if cash else '—'}</b> RCOIN\n"
+            f"Ставка: <b>{fmt(bet)}</b> RUBIN\n"
+            f"Забрать сейчас: <b>{fmt(cash) if cash else '—'}</b> RUBIN\n"
             f"Следующий шаг: <b>x{next_mult:.1f}</b></blockquote>{extra}")
 
 
@@ -4756,10 +4786,10 @@ def lab_give_up(sid: int, uid: int) -> dict:
 async def lab_offer(m: Message, bet: int):
     uid = m.from_user.id
     if bet < LAB_MIN:
-        return await m.reply(f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RCOIN.")
+        return await m.reply(f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RUBIN.")
     sid = lab_new(uid, bet)
     if not sid:
-        return await m.reply("Недостаточно RCOIN для такой ставки.")
+        return await m.reply("Недостаточно RUBIN для такой ставки.")
     s = sess_get(sid)
     await m.reply(lab_text(sid, s), reply_markup=lab_kb(sid, s))
 
@@ -4773,7 +4803,7 @@ async def cmd_lab(message: Message, state: FSMContext):
     bet = parse_amount(parts[1], u["balance_coin"]) if len(parts) > 1 else 0
     if bet < LAB_MIN:
         return await message.reply("Использование: <code>лабиринт 10000</code>\n"
-                                   f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RCOIN.")
+                                   f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RUBIN.")
     await lab_offer(message, bet)
 
 
@@ -4786,7 +4816,7 @@ async def cb_lab(cb: CallbackQuery, state: FSMContext):
         return await ask(cb, state, "ev_bet",
                          f"{E('item_8')} <b>ЛЕДЯНОЙ ЛАБИРИНТ</b>\n\n"
                          "Три развилки. Ошибка — ставка сгорает. Дойди до конца и забери x5.\n"
-                         f"Минимальная ставка: <b>{fmt(LAB_MIN)}</b> RCOIN.\n\nВведи сумму ставки:",
+                         f"Минимальная ставка: <b>{fmt(LAB_MIN)}</b> RUBIN.\n\nВведи сумму ставки:",
                          key="lab")
     try:
         sid = int(parts[2])
@@ -4806,7 +4836,7 @@ async def cb_lab(cb: CallbackQuery, state: FSMContext):
     if r["status"] == "lost":
         text = lab_text(sid, s, "\n\n<b>Неверный ход.</b> Ставка сгорела.")
     elif r["status"] == "won":
-        text = lab_text(sid, s, f"\n\n{E('win')} <b>Успех!</b> Забрано <b>+{fmt(r['payout'])}</b> RCOIN.")
+        text = lab_text(sid, s, f"\n\n{E('win')} <b>Успех!</b> Забрано <b>+{fmt(r['payout'])}</b> RUBIN.")
     else:
         text = lab_text(sid, s, "\n\nВыбери сторону или забери деньги.")
     await safe_edit(cb, text, lab_kb(sid, s, over=r["status"] in ("won", "lost")))
@@ -4833,7 +4863,7 @@ async def f_ev_bet(m: Message, state: FSMContext, d, txt):
         u = get_user(m.from_user.id)
         bet = parse_amount(txt, u["balance_coin"])
         if bet < LAB_MIN:
-            return await m.reply(f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RCOIN. Введи сумму ещё раз или «отмена».")
+            return await m.reply(f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RUBIN. Введи сумму ещё раз или «отмена».")
         await state.clear()
         return await lab_offer(m, bet)
     if key in ("mines", "tower"):
@@ -4841,10 +4871,10 @@ async def f_ev_bet(m: Message, state: FSMContext, d, txt):
         bet = parse_amount(txt, u["balance_coin"])
         min_bet = EV_MINES_MIN if key == "mines" else EV_TOWER_MIN
         if bet < min_bet:
-            return await m.reply(f"Минимальная ставка <b>{fmt(min_bet)}</b> RCOIN. Введи сумму ещё раз.")
+            return await m.reply(f"Минимальная ставка <b>{fmt(min_bet)}</b> RUBIN. Введи сумму ещё раз.")
         if not spend(m.from_user.id, bet):
             await state.clear()
-            return await m.reply("Недостаточно RCOIN.")
+            return await m.reply("Недостаточно RUBIN.")
         await state.clear()
         if key == "mines":
             sid = mines_start(m.from_user.id, bet, 3)
@@ -4868,7 +4898,7 @@ async def f_ev_bet(m: Message, state: FSMContext, d, txt):
     u = get_user(m.from_user.id)
     bet = parse_amount(txt, u["balance_coin"])
     if bet < g["min"]:
-        return await m.reply(f"Минимальная ставка <b>{fmt(g['min'])}</b> RCOIN. Введи сумму ещё раз или «отмена».")
+        return await m.reply(f"Минимальная ставка <b>{fmt(g['min'])}</b> RUBIN. Введи сумму ещё раз или «отмена».")
     await state.clear()
     ev_award_snow(m.from_user.id, bet)
     idx = ev_game_index(key)
@@ -4901,10 +4931,10 @@ async def cmd_play_event(message: Message, state: FSMContext):
             return await step(message, state, "ev_bet",
                               f"{E('item_8')} <b>ЛЕДЯНОЙ ЛАБИРИНТ</b>\n\n"
                               "Три развилки. Ошибка — ставка сгорает. Дойди до конца и забери x5.\n"
-                              f"Минимальная ставка: <b>{fmt(LAB_MIN)}</b> RCOIN.\n\nВведи сумму ставки:",
+                              f"Минимальная ставка: <b>{fmt(LAB_MIN)}</b> RUBIN.\n\nВведи сумму ставки:",
                               key="lab")
         if bet < LAB_MIN:
-            return await message.reply(f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RCOIN.")
+            return await message.reply(f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RUBIN.")
         return await lab_offer(message, bet)
     g = next((x for x in SNOW_GAMES.values() if x["key"] == key), None)
     if not g:
@@ -4913,10 +4943,10 @@ async def cmd_play_event(message: Message, state: FSMContext):
         idx = ev_game_index(key)
         return await step(message, state, "ev_bet",
                           f"{E('item_' + str(idx))} <b>{g['name']}</b>\n\n{g['desc']}\n"
-                          f"Минимальная ставка: <b>{fmt(g['min'])}</b> RCOIN.\n\nВведи сумму ставки:",
+                          f"Минимальная ставка: <b>{fmt(g['min'])}</b> RUBIN.\n\nВведи сумму ставки:",
                           key=key)
     if bet < g["min"]:
-        return await message.reply(f"Минимальная ставка <b>{fmt(g['min'])}</b> RCOIN.")
+        return await message.reply(f"Минимальная ставка <b>{fmt(g['min'])}</b> RUBIN.")
     ev_award_snow(u["user_id"], bet)
     await message.reply(run_snow(u["user_id"], bet, key),
                         reply_markup=kb([btn("Играть ещё", f"evg:{key}", icon=f"item_{ev_game_index(key)}"),
@@ -4945,9 +4975,9 @@ async def cmd_ng(message: Message, state: FSMContext):
         if not 1 <= cnt <= 10:
             return await message.reply("Мин от 1 до 10.")
         if bet < EV_MINES_MIN:
-            return await message.reply(f"Минимальная ставка <b>{fmt(EV_MINES_MIN)}</b> RCOIN.")
+            return await message.reply(f"Минимальная ставка <b>{fmt(EV_MINES_MIN)}</b> RUBIN.")
         if not spend(u["user_id"], bet):
-            return await message.reply("Недостаточно RCOIN.")
+            return await message.reply("Недостаточно RUBIN.")
         sid = mines_start(u["user_id"], bet, cnt)
         st = sess_get(sid)["state"]
         st["ev"] = True
@@ -4961,9 +4991,9 @@ async def cmd_ng(message: Message, state: FSMContext):
         if not 1 <= bombs <= 3:
             return await message.reply("Мин в ряду от 1 до 3.")
         if bet < EV_TOWER_MIN:
-            return await message.reply(f"Минимальная ставка <b>{fmt(EV_TOWER_MIN)}</b> RCOIN.")
+            return await message.reply(f"Минимальная ставка <b>{fmt(EV_TOWER_MIN)}</b> RUBIN.")
         if not spend(u["user_id"], bet):
-            return await message.reply("Недостаточно RCOIN.")
+            return await message.reply("Недостаточно RUBIN.")
         sid = climb_start(u["user_id"], bet, "tower", bombs)
         st = sess_get(sid)["state"]
         st["ev"] = True
@@ -4974,7 +5004,7 @@ async def cmd_ng(message: Message, state: FSMContext):
             reply_markup=climb_kb(sid, st))
     if game in ("лабиринт", "лаб", "lab"):
         if bet < LAB_MIN:
-            return await message.reply(f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RCOIN.")
+            return await message.reply(f"Минимальная ставка <b>{fmt(LAB_MIN)}</b> RUBIN.")
         return await lab_offer(message, bet)
     return await message.reply("Игра не найдена. Доступно: мины, башня, лабиринт.")
 
@@ -5006,7 +5036,7 @@ async def cb_events(cb: CallbackQuery, state: FSMContext):
             inv_add(uid, item)
             line = f"\n🎁 <b>Найден предмет:</b> {E(item)} <i>{SOUVENIRS[item]}</i>\n<blockquote>Предмет сохранён на твоём складе!</blockquote>"
         more = [btn("Открыть ещё", "ev:stash", "diamond")] if used + 1 < STASH_CELLS else []
-        await safe_edit(cb, f"{E('diamond')} <b>ЗИМНИЙ СКЛАД</b>\n\n{E('win')} Ячейка {used + 1}/{STASH_CELLS}\nПриз: <b>+{fmt(prize)} RCOIN</b>{line}",
+        await safe_edit(cb, f"{E('diamond')} <b>ЗИМНИЙ СКЛАД</b>\n\n{E('win')} Ячейка {used + 1}/{STASH_CELLS}\nПриз: <b>+{fmt(prize)} RUBIN</b>{line}",
                         kb(more, back) if more else kb(back))
         return await ans(cb, f"+{fmt(prize)}")
     if act == "boss":
@@ -5030,14 +5060,14 @@ async def cb_events(cb: CallbackQuery, state: FSMContext):
         add_coin(uid, reward)
         kill = boss_hit(uid, dmg)
         b = boss_state()
-        await safe_edit(cb, f"{E('win')} <b>УДАР!</b>\n\nУрон: <b>{fmt(dmg)}</b>\nНаграда: <b>+{fmt(reward)} RCOIN</b>\n\nHP: {fmt(b['hp'])}/{fmt(b['max'])}\n<code>{bar(b['max'] - b['hp'], b['max'])}</code>",
+        await safe_edit(cb, f"{E('win')} <b>УДАР!</b>\n\nУрон: <b>{fmt(dmg)}</b>\nНаграда: <b>+{fmt(reward)} RUBIN</b>\n\nHP: {fmt(b['hp'])}/{fmt(b['max'])}\n<code>{bar(b['max'] - b['hp'], b['max'])}</code>",
                         kb(back))
         await ans(cb, f"-{fmt(dmg)} HP")
         if kill is not None:
             asyncio.create_task(boss_notify(kill))
         return
     if act == "santa":
-        return await ask(cb, state, "santa", "Сколько RCOIN отдать Санте? (урон = сумма; шанс найти сувенир растёт с суммой)")
+        return await ask(cb, state, "santa", "Сколько RUBIN отдать Санте? (урон = сумма; шанс найти сувенир растёт с суммой)")
     if act == "wheel":
         left = 6 * 3600 - (now() - u["ev_wheel_last"])
         if left > 0:
@@ -5046,7 +5076,7 @@ async def cb_events(cb: CallbackQuery, state: FSMContext):
             return await ans(cb)
         prize = random.choices([p for p, _ in WHEEL], weights=[w for _, w in WHEEL])[0]
         add_coin(uid, prize)
-        await safe_edit(cb, f"{E('spin')} <b>КОЛЕСО УДАЧИ</b>\n\n{E('win')} Выпало: <b>{fmt(prize)} RCOIN</b>", kb(back))
+        await safe_edit(cb, f"{E('spin')} <b>КОЛЕСО УДАЧИ</b>\n\n{E('win')} Выпало: <b>{fmt(prize)} RUBIN</b>", kb(back))
         return await ans(cb, f"+{fmt(prize)}")
     if act == "quests":
         lines, rows = [f"{E('treasury')} <b>КВЕСТЫ НА СЕГОДНЯ</b>\n"], []
@@ -5067,15 +5097,15 @@ async def cb_events(cb: CallbackQuery, state: FSMContext):
         if x("INSERT OR IGNORE INTO quests(user_id,day,key,value) VALUES(?,?,?,1)", (uid, today(), "c:" + key))[0] != 1:
             return await ans(cb, "Уже получено", True)
         add_coin(uid, qd[3])
-        await ans(cb, f"+{fmt(qd[3])} RCOIN", True)
+        await ans(cb, f"+{fmt(qd[3])} RUBIN", True)
         return await cb_events(cb.model_copy(update={"data": "ev:quests"}), state)
 
 
 async def santa_help(uid: int, amount: int) -> Tuple[str, Optional[List[Tuple[int, int]]]]:
     if amount < 10_000:
-        return "Минимальная помощь — 10 000 RCOIN.", None
+        return "Минимальная помощь — 10 000 RUBIN.", None
     if not spend(uid, amount):
-        return f"{E('lock')} Недостаточно RCOIN.", None
+        return f"{E('lock')} Недостаточно RUBIN.", None
     treasury_add(amount // 10)
     kill = boss_hit(uid, amount)
     x("UPDATE users SET ev_points=ev_points+1 WHERE user_id=?", (uid,))
@@ -5085,7 +5115,7 @@ async def santa_help(uid: int, amount: int) -> Tuple[str, Optional[List[Tuple[in
         inv_add(uid, k)
         item = f"\n🎁 Санта подарил: {E(k)} <i>{SOUVENIRS[k]}</i>"
     b = boss_state()
-    return (f"{E('win')} <b>ПОМОЩЬ САНТЕ!</b>\n\n💸 Отдано: {fmt(amount)} RCOIN\n⚔️ Урон боссу: <b>{fmt(amount)}</b>{item}\n\n"
+    return (f"{E('win')} <b>ПОМОЩЬ САНТЕ!</b>\n\n💸 Отдано: {fmt(amount)} RUBIN\n⚔️ Урон боссу: <b>{fmt(amount)}</b>{item}\n\n"
             f"HP: {fmt(b['hp'])}/{fmt(b['max'])}\n<code>{bar(b['max'] - b['hp'], b['max'])}</code>"), kill
 
 
@@ -5129,13 +5159,13 @@ async def cmd_santa2(message: Message):
 
 # ============================ АДМИН-ПАНЕЛЬ ============================
 ADMIN_ACTIONS = {
-    "give_coin": ("💰 Выдать RCOIN", True, ["Сумма RCOIN (1к, 1кк…)"]),
+    "give_coin": ("💰 Выдать RUBIN", True, ["Сумма RUBIN (1к, 1кк…)"]),
     "give_rbp": ("💎 Выдать RBP", True, ["Сумма RBP"]),
     "give_stars": ("⭐ Выдать Stars", True, ["Сумма Stars"]),
-    "take_coin": ("💰 Снять RCOIN", True, ["Сумма RCOIN"]),
+    "take_coin": ("💰 Снять RUBIN", True, ["Сумма RUBIN"]),
     "take_rbp": ("💎 Снять RBP", True, ["Сумма RBP"]),
     "take_stars": ("⭐ Снять Stars", True, ["Сумма Stars"]),
-    "reset_coin": ("🔄 Обнулить RCOIN", True, []),
+    "reset_coin": ("🔄 Обнулить RUBIN", True, []),
     "reset_bank": ("🏦 Обнулить банк", True, []),
     "reset_rbp": ("💎 Обнулить RBP", True, []),
     "reset_all": ("⚠️ Обнулить всё", True, []),
@@ -5152,8 +5182,8 @@ ADMIN_ACTIONS = {
     "treasury": ("🏦 Доступ к казне (вкл/выкл)", True, []),
     "info": ("ℹ️ Инфо об игроке", True, []),
     "history": ("📜 История игр игрока", True, []),
-    "nft_create": ("🎨 Создать NFT игроку", True, ["Название NFT", "Редкость: common / uncommon / rare / epic / legendary", "Оценка в RCOIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Стандартный/Зимний/Снежный/Золотой/Неоновый/Призрачный/Космический или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото-эмодзи (например 🐧) или random"]),
-    "nft_self": ("🎨 Создать NFT себе", False, ["Название NFT", "Редкость: common / uncommon / rare / epic / legendary", "Оценка в RCOIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Стандартный/Зимний/Снежный/Золотой/Неоновый/Призрачный/Космический или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото-эмодзи (например 🐧) или random"]),
+    "nft_create": ("🎨 Создать NFT игроку", True, ["Название NFT", "Редкость: common / uncommon / rare / epic / legendary", "Оценка в RUBIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Стандартный/Зимний/Снежный/Золотой/Неоновый/Призрачный/Космический или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото-эмодзи (например 🐧) или random"]),
+    "nft_self": ("🎨 Создать NFT себе", False, ["Название NFT", "Редкость: common / uncommon / rare / epic / legendary", "Оценка в RUBIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Стандартный/Зимний/Снежный/Золотой/Неоновый/Призрачный/Космический или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото-эмодзи (например 🐧) или random"]),
     "gift_give": ("💌 Выдать подарок-бокс игроку", True, ["Редкость: common / uncommon / rare / epic / legendary / random"]),
     "gift_gen": ("🎁 Сгенерировать подарок (код)", False, ["Редкость: common / uncommon / rare / epic / legendary / random"]),
     "mailing": ("📨 Рассылка", False, ["Текст рассылки (HTML разрешён)"]),
@@ -5244,7 +5274,7 @@ def admin_exec(action: str, tid: Optional[int], a: List[str], by: int) -> str:
         return f"🏦 Доступ к казне для {nm}: {'ВКЛЮЧЕН' if new else 'ВЫКЛЮЧЕН'}"
     elif action == "info":
         st = q("SELECT COUNT(*) n, SUM(is_win) w FROM bet_history WHERE user_id=?", (tid,), one=True)
-        return (f"ℹ️ <b>{nm}</b> ({tid}) @{esc(u['username'] or '—')}\n💰 {fmt(u['balance_coin'])} RCOIN · 💎 {fmt(u['balance_point'])} RBP · 🏦 {fmt(u['bank_balance'])} · ⭐ {u['stars_balance']}\n"
+        return (f"ℹ️ <b>{nm}</b> ({tid}) @{esc(u['username'] or '—')}\n💰 {fmt(u['balance_coin'])} RUBIN · 💎 {fmt(u['balance_point'])} RBP · 🏦 {fmt(u['bank_balance'])} · ⭐ {u['stars_balance']}\n"
                 f"🎯 Игр {st['n']}, побед {st['w'] or 0}\n🏷 Ранг: {esc(u['rank_title'])}\n🚫 Бан: {'да' if u['banned_until'] > now() else 'нет'} · 🔇 Мут: {'да' if u['muted_until'] > now() else 'нет'}\n"
                 f"🏛 Доступ к казне: {'да' if u['treasury_access'] else 'нет'}")
     elif action == "history":
@@ -5341,7 +5371,7 @@ async def cb_admin(cb: CallbackQuery, state: FSMContext):
     if action == "stats":
         r = q("SELECT COUNT(*) n, SUM(balance_coin) c, SUM(balance_point) p, SUM(bank_balance) b, SUM(stars_balance) s FROM users", one=True)
         bets = q("SELECT COUNT(*) n FROM bet_history", one=True)["n"]
-        await cb.message.answer(f"📊 <b>СТАТИСТИКА</b>\n👥 Игроков: {fmt(r['n'])}\n💰 RCOIN: {fmt(r['c'] or 0)}\n💎 RBP: {fmt(r['p'] or 0)}\n🏦 В банках: {fmt(r['b'] or 0)}\n⭐ Stars: {fmt(r['s'] or 0)}\n"
+        await cb.message.answer(f"📊 <b>СТАТИСТИКА</b>\n👥 Игроков: {fmt(r['n'])}\n💰 RUBIN: {fmt(r['c'] or 0)}\n💎 RBP: {fmt(r['p'] or 0)}\n🏦 В банках: {fmt(r['b'] or 0)}\n⭐ Stars: {fmt(r['s'] or 0)}\n"
                                 f"🎯 Ставок: {fmt(bets)}\n🏛 Казна: {fmt(treasury_get())}")
         return await ans(cb)
     if action == "users":
@@ -5487,7 +5517,7 @@ async def distribute_check(kind: str) -> bool:
         cid = gen_code()
         x("INSERT INTO checks(check_id,owner_id,amount,max_activations,description,created_at) VALUES(?,?,?,?,?,?)",
           (cid, 0, amount, len(ids), "Ежедневный чек", now()))
-        text = box("<b>🎁 ЕЖЕДНЕВНЫЙ ЧЕК</b>", f"💰 Тебе: <b>{fmt(amount)} RCOIN</b>",
+        text = box("<b>🎁 ЕЖЕДНЕВНЫЙ ЧЕК</b>", f"💰 Тебе: <b>{fmt(amount)} RUBIN</b>",
                    "Нажми кнопку — чек активируется один раз.")
         markup = kb([btn(f"Забрать {fmt(amount)}", url=deeplink("check_" + cid), icon="check")])
         sent = 0
@@ -5517,7 +5547,7 @@ async def distribute_check(kind: str) -> bool:
         cid = gen_code()
         x("INSERT INTO checks(check_id,owner_id,amount,max_activations,description,created_at) VALUES(?,?,?,?,?,?)",
           (cid, 0, amount, slots, "Авточек из казны", now()))
-        text = box(f"<b>{title}</b>", f"💰 Чек: <b>{fmt(amount)} RCOIN</b>",
+        text = box(f"<b>{title}</b>", f"💰 Чек: <b>{fmt(amount)} RUBIN</b>",
                    f"🎟 Активаций: <b>{fmt(slots)}</b>",
                    "Нажми кнопку — чек активируется один раз на игрока.")
         markup = kb([btn(f"Забрать {fmt(amount)}", url=deeplink("check_" + cid), icon="check")])
@@ -5548,7 +5578,7 @@ async def distribute_check(kind: str) -> bool:
     if kind == "sat":
         for uid in ids:
             inv_add(uid, random.choice(list(SOUVENIRS)))
-    text = box(f"<b>{title}</b>", f"💰 Каждому игроку: <b>+{fmt(amount)} RCOIN</b> из казны" + ("\n🎁 + новогодний сувенир на склад!" if kind == "sat" else ""),
+    text = box(f"<b>{title}</b>", f"💰 Каждому игроку: <b>+{fmt(amount)} RUBIN</b> из казны" + ("\n🎁 + новогодний сувенир на склад!" if kind == "sat" else ""),
                "Заходи в бота и играй! 🚀")
     try:
         await bot.send_message(ANNOUNCE_CHAT, text)
@@ -5572,7 +5602,7 @@ async def scheduler_loop():
             prev_day = (n - timedelta(days=1)).strftime("%Y-%m-%d")
             if not kv_get("snowman:paid:" + prev_day):
                 for winner_uid, place, amount in distribute_snowman_rewards(prev_day):
-                    await _dm(winner_uid, f"⛄ <b>СНЕЖНЫЙ МАРАФОН ЗАВЕРШЁН!</b>\nТвоё место: <b>#{place}</b>\nНаграда из казны: <b>+{fmt(amount)} RCOIN</b>")
+                    await _dm(winner_uid, f"⛄ <b>СНЕЖНЫЙ МАРАФОН ЗАВЕРШЁН!</b>\nТвоё место: <b>#{place}</b>\nНаграда из казны: <b>+{fmt(amount)} RUBIN</b>")
             if n.weekday() == 4 and n.hour >= 23 and not kv_get("auto:fri:" + d):
                 if int(tset_get().get("auto_fri") or 0):
                     kv_set("auto:fri:" + d, "1")
@@ -5678,14 +5708,14 @@ def w_spend(u, bet: int, lo: int = 10) -> Optional[dict]:
     if bet < lo:
         return w_err(f"Минимальная ставка {lo}")
     if not spend(u["user_id"], bet):
-        return w_err("Недостаточно RCOIN")
+        return w_err("Недостаточно RUBIN")
     return None
 
 
 # ---------- арена: квадратная сцена со ставками ----------
 AR: Dict[str, Any] = {}
 AR_HIST: List[dict] = []
-AR_CD, AR_ROLL, AR_SHOW, AR_MAX = 15, 11, 14, 10
+AR_CD, AR_ROLL, AR_SHOW, AR_MAX = 15, 7, 9, 10
 AR_MIN_BET = 1
 ARENA_HEX = ["#ff8a3d", "#3d9bff", "#35d07f", "#b06bff", "#ffd23d", "#ff5c5c", "#2de2e6", "#c98bff", "#8dff6b", "#ff7ab8"]
 ARENA_BLACK = "#111111"
@@ -5726,7 +5756,7 @@ def ar_restore():
                 add_coin(int(uid), bet)
                 refunded += bet
         if refunded:
-            log.warning("Арена: возвращены ставки после перезапуска — %s RCOIN", refunded)
+            log.warning("Арена: возвращены ставки после перезапуска — %s RUBIN", refunded)
     except Exception:
         log.exception("ar_restore")
     kv_set("arena:web", "{}")
@@ -5771,7 +5801,7 @@ def ar_tick():
             payout = int(prize * win_mult(winner)) if prize > win_bet > 0 else prize
             for uid, p in players.items():
                 settle(uid, "arena", int(p.get("bet", 0) or 0), prize if uid == winner else 0, "web arena")
-            AR_HIST.insert(0, {"name": players[winner]["name"], "reward": f"{fmt(payout)} RCOIN", "paid": True})
+            AR_HIST.insert(0, {"name": players[winner]["name"], "reward": f"{fmt(payout)} RUBIN", "paid": True})
         else:
             x("INSERT OR IGNORE INTO it_progress(user_id) VALUES(?)", (winner,))
             x("UPDATE it_progress SET xp=xp+25 WHERE user_id=?", (winner,))
@@ -5797,7 +5827,7 @@ async def arena_loop():
             if res:
                 winner, prize = res
                 if prize:
-                    await _dm(winner, f"{E('win')} <b>Арена завершена!</b> Ты забрал <b>{fmt(prize)}</b> RCOIN.")
+                    await _dm(winner, f"{E('win')} <b>Арена завершена!</b> Ты забрал <b>{fmt(prize)}</b> RUBIN.")
                 else:
                     await _dm(winner, f"{E('win')} <b>Арена завершена!</b> Ты получил <b>25 XP</b> за победу.")
         except Exception:
@@ -5846,11 +5876,9 @@ def a_arena_join(u, body):
     except (TypeError, ValueError):
         bet = 0
     if bet < AR_MIN_BET:
-        return w_err(f"Минимальная ставка {fmt(AR_MIN_BET)} RCOIN")
-    if bet > MAX_BET:
-        return w_err(f"Максимальная ставка {fmt(MAX_BET)} RCOIN")
+        return w_err(f"Минимальная ставка {fmt(AR_MIN_BET)} RUBIN")
     if not spend(uid, bet):
-        return w_err("Недостаточно RCOIN")
+        return w_err("Недостаточно RUBIN")
     name = re.sub(r"<[^>]+>", "", uname(u, False))
     requested = str(body.get("color", "")).lower()
     if requested == ARENA_BLACK and not is_premium(uid):
@@ -5889,11 +5917,9 @@ def a_arena_add(u, body):
     except (TypeError, ValueError):
         extra = 0
     if extra < AR_MIN_BET:
-        return w_err(f"Минимальная добавка {fmt(AR_MIN_BET)} RCOIN")
-    if int(AR["players"][uid].get("bet", 0) or 0) + extra > MAX_BET:
-        return w_err(f"Максимальная ставка {fmt(MAX_BET)} RCOIN")
+        return w_err(f"Минимальная добавка {fmt(AR_MIN_BET)} RUBIN")
     if not spend(uid, extra):
-        return w_err("Недостаточно RCOIN")
+        return w_err("Недостаточно RUBIN")
     AR["players"][uid]["bet"] = int(AR["players"][uid].get("bet", 0) or 0) + extra
     _ar_save()
     return {"ok": True, "state": ar_state(uid), "balance": int(get_user(uid)["balance_coin"])}
@@ -6061,10 +6087,10 @@ def a_mines_cash(u, body):
 
 
 WEBAPP_HTML = r"""<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover,user-scalable=no"><title>RCOIN · Игровой центр</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover,user-scalable=no"><title>RUBIN · Игровой центр</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 :root{color-scheme:dark;--bg:#080b10;--panel:#111720;--panel2:#151e29;--line:#263443;--text:#f4f7fb;--muted:#8d9baa;--blue:#2798ff;--green:#27c982;--red:#ff5268;--gold:#ffc45d;--radius:22px}
-*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}body{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:radial-gradient(900px 500px at 100% -10%,#12304a 0%,transparent 60%),radial-gradient(700px 450px at -20% 40%,#172433 0%,transparent 60%),var(--bg);color:var(--text);min-height:100vh;padding:calc(14px + env(safe-area-inset-top)) 14px calc(100px + env(safe-area-inset-bottom));overflow-x:hidden}.wrap{max-width:760px;margin:auto}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}.brand{font-size:19px;font-weight:950;letter-spacing:.08em}.brand span{color:var(--blue)}.wallet{background:#111b26;border:1px solid #263b50;padding:9px 13px;border-radius:999px;font-weight:850}.wallet small{color:var(--muted);font-size:10px;margin-right:6px}.hero{background:linear-gradient(135deg,#142638,#101720 65%);border:1px solid #2b4054;border-radius:28px;padding:20px;margin-bottom:14px;position:relative;overflow:hidden}.hero:after{content:"";position:absolute;width:190px;height:190px;right:-65px;top:-85px;border-radius:50%;background:#178cf2;filter:blur(75px);opacity:.28}.eyebrow{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#91a7bb;font-weight:800}.balance{font-size:clamp(27px,7vw,38px);font-weight:950;margin:7px 0 4px;letter-spacing:-1px}.balance small{font-size:15px;color:#8dbde7}.subline{color:var(--muted);font-size:12px}.copy{margin-top:12px;border:1px dashed #52677b;background:#0c141d;color:#c7d8e8;padding:9px 12px;border-radius:12px;width:100%;text-align:left;font:600 13px ui-monospace,monospace}.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:9px;margin:12px 0}.stat{background:var(--panel);border:1px solid var(--line);border-radius:17px;padding:13px}.stat span{display:block;color:var(--muted);font-size:11px;margin-bottom:5px}.stat b{font-size:16px}.panel{background:linear-gradient(155deg,#141d27,#0f151d);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin:12px 0;box-shadow:0 12px 32px #0003}.panel h2{font-size:16px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between}.muted{color:var(--muted);font-size:12px;line-height:1.5}.nav{position:fixed;z-index:10;bottom:calc(10px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:min(720px,calc(100% - 24px));display:grid;grid-template-columns:repeat(5,1fr);gap:5px;padding:7px;background:#111923ed;border:1px solid #304153;border-radius:22px;backdrop-filter:blur(18px);box-shadow:0 12px 40px #0009}.nav button{border:0;background:transparent;color:#8191a1;padding:10px 3px;border-radius:15px;font-size:10px;font-weight:800}.nav button i{display:block;font-style:normal;font-size:18px;margin-bottom:4px}.nav button.active{background:#173a59;color:#eaf6ff;box-shadow:inset 0 0 0 1px #2d77b2}.page{display:none}.page.active{display:block;animation:fade .22s ease}@keyframes fade{from{opacity:.3;transform:translateY(5px)}to{opacity:1;transform:none}}.actions{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:14px}.action{border:1px solid #304255;background:#172431;color:#eaf4ff;padding:12px 6px;border-radius:15px;font-size:12px;font-weight:800}.action:active,.btn:active{transform:scale(.98)}.btn{width:100%;border:0;border-radius:15px;padding:14px 16px;font-weight:900;font-size:14px;color:white;background:linear-gradient(135deg,#1687ed,#2864d9);margin-top:9px}.btn.green{background:linear-gradient(135deg,#21c981,#149c72);color:#061b13}.btn.red{background:linear-gradient(135deg,#ff536b,#cf294a)}.btn.ghost{background:#1a2632;border:1px solid #35485b;color:#dce8f4}.row{display:flex;gap:9px;align-items:center}.row>*{min-width:0;flex:1}input{width:100%;padding:13px;border-radius:13px;border:1px solid #34495e;background:#0a1119;color:white;font-size:15px;font-weight:800;outline:none}input:focus{border-color:var(--blue)}.profile-head{display:flex;align-items:center;gap:13px;margin:4px 0 12px}.profile-photo{width:58px;height:58px;border-radius:50%;object-fit:cover;border:2px solid #4b91c9;background:#22384b}.profile-photo.fallback{display:grid;place-items:center;color:#fff;font-weight:900;font-size:22px}.color-picks{display:flex;gap:9px;flex-wrap:wrap;margin:10px 0}.color-pick{width:30px;height:30px;border-radius:50%;border:2px solid #ffffff33;cursor:pointer}.color-pick.selected{outline:2px solid white;outline-offset:3px}.snowman-score{display:flex;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid #253747}.players{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.player{display:flex;align-items:center;gap:9px;background:#0c141d;border:1px solid #263849;border-radius:14px;padding:10px}.avatar{width:35px;height:35px;border-radius:50%;display:grid;place-items:center;font-weight:900;color:#07111a;flex:none}.player b{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.player small{display:block;color:var(--muted);font-size:10px;margin-top:2px}.arena{display:grid;place-items:center;min-height:250px;background:radial-gradient(circle at 50% 50%,#1b3448,#0b121b 70%);border:1px solid #2a4155;border-radius:22px;overflow:hidden}.arena canvas{width:min(100%,340px);height:auto}.status{text-align:center;font-size:18px;font-weight:900;margin:12px 0 4px}.progress{height:7px;background:#243241;border-radius:20px;overflow:hidden;margin-top:12px}.progress span{height:100%;display:block;width:0;background:linear-gradient(90deg,#259aff,#55d4ff);transition:width .25s}.chart{width:100%;height:190px;display:block;background:#0b131c;border-radius:16px}.price{font-size:28px;font-weight:950}.up{color:var(--green)}.down{color:var(--red)}.trade-buttons{display:grid;grid-template-columns:1fr 1fr;gap:9px}.trade-buttons .btn{margin-top:0}.gridcards{display:grid;grid-template-columns:repeat(2,1fr);gap:9px}.tile{border:1px solid #2b3b4b;border-radius:17px;background:#101923;padding:14px;min-height:105px}.tile .ico{font-size:25px;margin-bottom:9px}.tile b{display:block;font-size:13px}.tile small{color:var(--muted);font-size:11px}.badge{display:inline-flex;align-items:center;padding:5px 9px;border:1px solid #31516a;background:#142b3e;border-radius:999px;color:#b9ddfa;font-size:10px;font-weight:900;margin:3px}.nft{border:1px solid #33475a;background:#0b131c;border-radius:16px;padding:10px}.nft img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:12px;background:#182432}.nft b{display:block;font-size:12px;margin-top:8px}.toast{position:fixed;left:50%;bottom:95px;transform:translate(-50%,15px);opacity:0;pointer-events:none;background:#1b2b3a;border:1px solid #42617b;padding:11px 16px;border-radius:13px;font-size:13px;font-weight:800;transition:.2s;z-index:20;max-width:90%;text-align:center}.toast.show{opacity:1;transform:translate(-50%,0)}.hide{display:none!important}@media(min-width:600px){.stats{grid-template-columns:repeat(4,1fr)}.gridcards{grid-template-columns:repeat(3,1fr)}}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}body{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:radial-gradient(900px 500px at 100% -10%,#12304a 0%,transparent 60%),radial-gradient(700px 450px at -20% 40%,#172433 0%,transparent 60%),var(--bg);color:var(--text);min-height:100vh;padding:calc(14px + env(safe-area-inset-top)) 14px calc(100px + env(safe-area-inset-bottom));overflow-x:hidden}.wrap{max-width:760px;margin:auto}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}.brand{font-size:19px;font-weight:950;letter-spacing:.08em}.brand span{color:var(--blue)}.wallet{background:#111b26;border:1px solid #263b50;padding:9px 13px;border-radius:999px;font-weight:850}.wallet small{color:var(--muted);font-size:10px;margin-right:6px}.hero{background:linear-gradient(135deg,#142638,#101720 65%);border:1px solid #2b4054;border-radius:28px;padding:20px;margin-bottom:14px;position:relative;overflow:hidden}.hero:after{content:"";position:absolute;width:190px;height:190px;right:-65px;top:-85px;border-radius:50%;background:#178cf2;filter:blur(75px);opacity:.28}.eyebrow{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#91a7bb;font-weight:800}.balance{font-size:clamp(27px,7vw,38px);font-weight:950;margin:7px 0 4px;letter-spacing:-1px}.balance small{font-size:15px;color:#8dbde7}.subline{color:var(--muted);font-size:12px}.copy{margin-top:12px;border:1px dashed #52677b;background:#0c141d;color:#c7d8e8;padding:9px 12px;border-radius:12px;width:100%;text-align:left;font:600 13px ui-monospace,monospace}.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:9px;margin:12px 0}.stat{background:var(--panel);border:1px solid var(--line);border-radius:17px;padding:13px}.stat span{display:block;color:var(--muted);font-size:11px;margin-bottom:5px}.stat b{font-size:16px}.panel{background:linear-gradient(155deg,#141d27,#0f151d);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin:12px 0;box-shadow:0 12px 32px #0003}.panel h2{font-size:16px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between}.muted{color:var(--muted);font-size:12px;line-height:1.5}.nav{position:fixed;z-index:10;bottom:calc(10px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:min(720px,calc(100% - 24px));display:grid;grid-template-columns:repeat(6,1fr);gap:5px;padding:7px;background:#111923ed;border:1px solid #304153;border-radius:22px;backdrop-filter:blur(18px);box-shadow:0 12px 40px #0009}.nav button{border:0;background:transparent;color:#8191a1;padding:10px 3px;border-radius:15px;font-size:10px;font-weight:800}.nav button i{display:block;font-style:normal;font-size:18px;margin-bottom:4px}.nav button.active{background:#173a59;color:#eaf6ff;box-shadow:inset 0 0 0 1px #2d77b2}.page{display:none}.page.active{display:block;animation:fade .22s ease}@keyframes fade{from{opacity:.3;transform:translateY(5px)}to{opacity:1;transform:none}}.actions{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:14px}.action{border:1px solid #304255;background:#172431;color:#eaf4ff;padding:12px 6px;border-radius:15px;font-size:12px;font-weight:800}.action:active,.btn:active{transform:scale(.98)}.btn{width:100%;border:0;border-radius:15px;padding:14px 16px;font-weight:900;font-size:14px;color:white;background:linear-gradient(135deg,#1687ed,#2864d9);margin-top:9px}.btn.green{background:linear-gradient(135deg,#21c981,#149c72);color:#061b13}.btn.red{background:linear-gradient(135deg,#ff536b,#cf294a)}.btn.ghost{background:#1a2632;border:1px solid #35485b;color:#dce8f4}.row{display:flex;gap:9px;align-items:center}.row>*{min-width:0;flex:1}input{width:100%;padding:13px;border-radius:13px;border:1px solid #34495e;background:#0a1119;color:white;font-size:15px;font-weight:800;outline:none}input:focus{border-color:var(--blue)}.profile-head{display:flex;align-items:center;gap:13px;margin:4px 0 12px}.profile-photo{width:58px;height:58px;border-radius:50%;object-fit:cover;border:2px solid #4b91c9;background:#22384b}.profile-photo.fallback{display:grid;place-items:center;color:#fff;font-weight:900;font-size:22px}.color-picks{display:flex;gap:9px;flex-wrap:wrap;margin:10px 0}.color-pick{width:30px;height:30px;border-radius:50%;border:2px solid #ffffff33;cursor:pointer}.color-pick.selected{outline:2px solid white;outline-offset:3px}.snowman-score{display:flex;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid #253747}.players{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.player{display:flex;align-items:center;gap:9px;background:#0c141d;border:1px solid #263849;border-radius:14px;padding:10px}.avatar{width:35px;height:35px;border-radius:50%;display:grid;place-items:center;font-weight:900;color:#07111a;flex:none}.player b{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.player small{display:block;color:var(--muted);font-size:10px;margin-top:2px}.arena{display:grid;place-items:center;min-height:250px;background:radial-gradient(circle at 50% 50%,#1b3448,#0b121b 70%);border:1px solid #2a4155;border-radius:22px;overflow:hidden}.arena canvas{width:min(100%,340px);height:auto}.status{text-align:center;font-size:18px;font-weight:900;margin:12px 0 4px}.progress{height:7px;background:#243241;border-radius:20px;overflow:hidden;margin-top:12px}.progress span{height:100%;display:block;width:0;background:linear-gradient(90deg,#259aff,#55d4ff);transition:width .25s}.chart{width:100%;height:190px;display:block;background:#0b131c;border-radius:16px}.price{font-size:28px;font-weight:950}.up{color:var(--green)}.down{color:var(--red)}.trade-buttons{display:grid;grid-template-columns:1fr 1fr;gap:9px}.trade-buttons .btn{margin-top:0}.gridcards{display:grid;grid-template-columns:repeat(2,1fr);gap:9px}.tile{border:1px solid #2b3b4b;border-radius:17px;background:#101923;padding:14px;min-height:105px}.tile .ico{font-size:25px;margin-bottom:9px}.tile b{display:block;font-size:13px}.tile small{color:var(--muted);font-size:11px}.badge{display:inline-flex;align-items:center;padding:5px 9px;border:1px solid #31516a;background:#142b3e;border-radius:999px;color:#b9ddfa;font-size:10px;font-weight:900;margin:3px}.nft{border:1px solid #33475a;background:#0b131c;border-radius:16px;padding:10px}.nft img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:12px;background:#182432}.nft b{display:block;font-size:12px;margin-top:8px}.toast{position:fixed;left:50%;bottom:95px;transform:translate(-50%,15px);opacity:0;pointer-events:none;background:#1b2b3a;border:1px solid #42617b;padding:11px 16px;border-radius:13px;font-size:13px;font-weight:800;transition:.2s;z-index:20;max-width:90%;text-align:center}.toast.show{opacity:1;transform:translate(-50%,0)}.hide{display:none!important}@media(min-width:600px){.stats{grid-template-columns:repeat(4,1fr)}.gridcards{grid-template-columns:repeat(3,1fr)}}
 
 /* RUBIN custom icon system: hand-drawn inline SVG, no emoji-font dependence */
 .glyph{width:25px;height:25px;display:inline-grid;place-items:center;flex:0 0 auto;vertical-align:middle;color:var(--glyph,#8fc8ff)}
@@ -6160,75 +6186,17 @@ body.theme-green{--bg:#07140f;--panel:#0f211a;--panel2:#132a21;--line:#234a39;--
 body.wall-banner{background-image:linear-gradient(#000000a8,#000000d8),url('/banner');background-size:cover;background-position:center}
 body.wall-plain{background:var(--bg)}
 
-
-.nav{grid-template-columns:repeat(7,1fr)!important;gap:2px!important}
-.nav button{font-size:9px!important;padding:8px 1px!important}
-.mine-disc{width:170px;height:170px;border-radius:50%;display:grid;place-items:center;position:relative;margin:8px auto 12px;background:conic-gradient(from 0deg,#2a2a31,#8d8794,#f2eef4,#6d6877,#2a2a31);box-shadow:inset 0 0 26px #000a,0 0 46px #ff2a5544,0 14px 34px #0008;animation:rspin 6s linear infinite}
-.mine-disc:after{content:"";position:absolute;inset:13px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#1c1c22,#09090b 72%);box-shadow:inset 0 0 18px #000}
-.mine-disc .ruby{position:relative;z-index:2;width:64px;height:64px;border-radius:14px;background:linear-gradient(150deg,#ff9fb0,#ff2d55 45%,#8e0d2b);box-shadow:0 0 28px #ff2d55aa,inset 0 2px 6px #fff7,inset 0 -4px 10px #4a001188;transform:rotate(45deg)}
-@keyframes rspin{to{transform:rotate(360deg)}}
-.tc-amount{text-align:center;font-size:clamp(28px,8.4vw,42px);font-weight:950;margin-top:10px;line-height:1.1;letter-spacing:-1.2px}
-.tc-amount span{font-size:14px;color:#8a8a92;letter-spacing:0;font-weight:700}
-.tc-meta{text-align:center;color:#8a8a92;font-size:13px;margin:6px 0 12px}
-.srv{display:flex;align-items:center;gap:12px;background:#10161e;border:1px solid #263443;border-radius:18px;padding:12px;margin-bottom:9px}
-.srv b{display:block;font-size:13px}.srv small{color:#8d9baa;font-size:11px}
-.srv .srv-btns{margin-left:auto;display:flex;gap:6px}
-.srv button{border:0;border-radius:999px;background:#2f7cf6;color:#fff;font-weight:800;padding:9px 12px;font-size:12px;cursor:pointer}
-.srv button.star{background:#6b4bd8}
-.srv.owned{border-color:#2b6e4a}
-.upg-wheel{width:212px;height:212px;border-radius:50%;position:relative;display:grid;place-items:center;margin:20px auto 14px;background:conic-gradient(#35d07f 0 calc(var(--ch,0) * 1%),#232327 0 100%);box-shadow:inset 0 0 0 10px #0b0b0d,inset 0 0 0 12px #2e2e35,0 18px 44px #000a}
-.upg-wheel:after{content:"";position:absolute;inset:34px;border-radius:50%;background:radial-gradient(circle at 40% 30%,#17171b,#0a0a0c 75%);box-shadow:inset 0 0 18px #000}
-.upg-chance{position:relative;z-index:2;font-size:34px;font-weight:950;letter-spacing:-1px;color:#fff}
-.upg-needle{position:absolute;left:50%;top:-18px;width:6px;height:142px;margin-left:-3px;transform-origin:50% 124px;transform:rotate(0deg);z-index:4;border-radius:6px;background:linear-gradient(180deg,#ffe083,#ffab2e 30%,transparent 30%);filter:drop-shadow(0 0 8px #ffab2eaa)}
-.upg-needle:before{content:"";position:absolute;top:0;left:50%;margin-left:-10px;border-left:10px solid transparent;border-right:10px solid transparent;border-top:20px solid #ffe083}
-.upg-stake{text-align:center;color:#8a8a92;font-size:12px;min-height:18px;margin-bottom:10px}
-.upg-pick .nft{cursor:pointer;position:relative}
-.upg-pick .nft.on{border-color:#35d07f!important;box-shadow:0 0 0 1px #35d07f88}
-.upg-pick .nft.on:after{content:"✓";position:absolute;top:8px;right:8px;width:22px;height:22px;border-radius:50%;background:#35d07f;color:#08150f;font-weight:900;display:grid;place-items:center;font-size:13px}
-.arch-price{color:#8a8a92;font-size:10px;margin-top:3px}
-.confetti{position:fixed;inset:0;pointer-events:none;z-index:60;overflow:hidden}
-.confetti i{position:absolute;width:9px;height:15px;border-radius:2px;animation:cfall linear forwards}
-@keyframes cfall{to{transform:translateY(112vh) rotate(720deg);opacity:.9}}
-.arena-square{transition:transform 2.4s cubic-bezier(.16,.7,.12,1)}
-.arena-square.finish{transform:scale(1.55);z-index:5;box-shadow:0 0 0 2px #ffd23d55,0 24px 70px #000}
-/* ===== RUBIN GLASS: стеклянный интерфейс ===== */
-:root{--acc1:#ff6b8a;--acc2:#b3133b;--acc3:#e0284f}
-body{background:#05060b!important;color:#f4f6ff!important}
-body:before{content:"";position:fixed;inset:0;z-index:-2;background:radial-gradient(900px 600px at 88% -8%,rgba(255,42,104,.34),transparent 60%),radial-gradient(800px 600px at -12% 22%,rgba(61,155,255,.28),transparent 60%),radial-gradient(700px 520px at 50% 112%,rgba(176,107,255,.30),transparent 60%),#05060b;animation:auroraShift 18s ease-in-out infinite alternate}
-@keyframes auroraShift{to{filter:hue-rotate(30deg) saturate(1.3)}}
-body:after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.5;background-image:radial-gradient(2px 2px at 20px 30px,rgba(255,255,255,.9),transparent),radial-gradient(2px 2px at 90px 120px,rgba(255,255,255,.7),transparent),radial-gradient(1.5px 1.5px at 160px 60px,rgba(255,255,255,.8),transparent),radial-gradient(2.5px 2.5px at 230px 180px,rgba(255,255,255,.95),transparent);background-size:260px 220px;animation:snowfall 16s linear infinite}
-@keyframes snowfall{to{background-position:30px 220px}}
-.hero,.panel,.stat,.tile,.nft,.gift-card,.player,.srv,.tc-card,.wallet,.arena-panel{background:linear-gradient(145deg,rgba(255,255,255,.15),rgba(255,255,255,.04))!important;border:1px solid rgba(255,255,255,.17)!important;-webkit-backdrop-filter:blur(22px) saturate(170%)!important;backdrop-filter:blur(22px) saturate(170%)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.38),inset 0 -12px 26px rgba(255,255,255,.025),0 14px 38px rgba(0,0,0,.45)!important;border-radius:26px!important}
-.stat,.player,.srv,.gift-card{border-radius:20px!important}
-.btn{background:linear-gradient(180deg,rgba(255,255,255,.36) 0%,rgba(255,255,255,0) 48%),linear-gradient(160deg,var(--acc1),var(--acc2))!important;border:1px solid rgba(255,255,255,.34)!important;border-radius:22px!important;color:#fff!important;box-shadow:inset 0 1.5px 0 rgba(255,255,255,.65),inset 0 -9px 16px rgba(0,0,0,.24),0 12px 28px rgba(0,0,0,.42)!important;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);text-shadow:0 1px 2px rgba(0,0,0,.35)}
-.btn.green{background:linear-gradient(180deg,rgba(255,255,255,.34) 0%,rgba(255,255,255,0) 48%),linear-gradient(160deg,#35e8a0,#0f8a63)!important}
-.btn.red{background:linear-gradient(180deg,rgba(255,255,255,.3) 0%,rgba(255,255,255,0) 48%),linear-gradient(160deg,#ff7d8c,#a41f2b)!important}
-.btn.ghost,.action,.chip,.theme-chip,.tc-btn{background:linear-gradient(180deg,rgba(255,255,255,.22),rgba(255,255,255,.05))!important;border:1px solid rgba(255,255,255,.2)!important;color:#eef2ff!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 8px 20px rgba(0,0,0,.35)!important;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
-.chip.on,.theme-chip.on{background:linear-gradient(180deg,rgba(255,255,255,.32),rgba(255,255,255,.08)),linear-gradient(160deg,var(--acc1),var(--acc2))!important;color:#fff!important}
-.btn:active,.action:active,.chip:active{transform:scale(.965)}
-input,.bet-input{background:rgba(255,255,255,.07)!important;border:1px solid rgba(255,255,255,.2)!important;color:#fff!important;border-radius:18px!important;box-shadow:inset 0 2px 8px rgba(0,0,0,.35)!important;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
-.nav{background:rgba(22,24,36,.5)!important;-webkit-backdrop-filter:blur(30px) saturate(190%)!important;backdrop-filter:blur(30px) saturate(190%)!important;border:1px solid rgba(255,255,255,.22)!important;border-radius:36px!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.42),0 22px 54px rgba(0,0,0,.62)!important;padding:9px 7px!important}
-.nav button{color:rgba(235,240,255,.55)!important;border-radius:26px!important}
-.nav button.active{background:linear-gradient(180deg,rgba(255,255,255,.32),rgba(255,255,255,.07))!important;color:#fff!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 6px 16px rgba(0,0,0,.35)!important}
-.nav button.active .glyph,.nav button.active i{filter:drop-shadow(0 0 8px rgba(255,255,255,.55))}
-.toast{background:rgba(24,26,38,.7)!important;-webkit-backdrop-filter:blur(24px);backdrop-filter:blur(24px);border:1px solid rgba(255,255,255,.22)!important;border-radius:20px!important}
-.brand{background:linear-gradient(90deg,#fff,#ff8aa5);-webkit-background-clip:text;background-clip:text;color:transparent}
-.brand span{color:#ff4d7d;-webkit-text-fill-color:#ff4d7d}
-.balance{text-shadow:0 0 28px rgba(255,90,130,.45)}
-.arena-square{border:1px solid rgba(255,255,255,.22)!important;box-shadow:inset 0 0 70px rgba(0,0,0,.55),0 20px 50px rgba(0,0,0,.55)!important}
 </style></head><body><main class="wrap">
-<header class="top"><div class="brand">RUBIN<span>·</span>BOT</div><div class="wallet"><small>RCOIN</small><span id="topBal">—</span></div></header>
-<section class="hero"><img class="hero-art" id="heroArt" src="/banner" alt="" onerror="this.remove()"><div class="eyebrow">ТВОЙ ИГРОВОЙ СЧЁТ</div><div class="balance" id="heroBal">— <small>RCOIN</small></div><div class="subline">Нажми на моно-строку ниже, чтобы скопировать баланс</div><button class="copy" id="copyBal" onclick="copyBalance()">·····················</button><div class="actions"><button class="action" onclick="sendBotAction('bonus')">🎁 Бонус</button><button class="action" onclick="sendBotAction('daily')">📅 Ежедневный</button><button class="action" onclick="go('career')">💼 Заработать</button></div></section>
-<div class="stats"><div class="stat"><span>🎮 Сыграно игр</span><b id="games">—</b></div><div class="stat"><span>🏅 Ранг</span><b id="rank">—</b></div><div class="stat"><span>⚔️ Победы в дуэлях</span><b id="wins">—</b></div><div class="stat"><span>📉 Проиграно RCOIN</span><b id="lost">—</b></div></div>
-<section id="home" class="page active"><div class="panel"><div class="profile-head"><img id="profilePhoto" class="profile-photo" src="" alt="Аватар"><div><h2 id="playerName">Игрок</h2><div class="muted" id="profileRank">Профиль RCOIN</div></div></div><div id="badges"></div><p class="muted" style="margin-top:10px">Твои достижения и статус отображаются здесь. Управление галочками — команда «Галочки» в боте.</p></div><div class="panel"><h2>Тема и обои</h2><div class="theme-row" id="themeRow"><button class="theme-chip" data-theme="dark" onclick="setTheme('dark')">Тёмная</button><button class="theme-chip" data-theme="blue" onclick="setTheme('blue')">Синяя</button><button class="theme-chip" data-theme="purple" onclick="setTheme('purple')">Фиолет</button><button class="theme-chip" data-theme="green" onclick="setTheme('green')">Зелёная</button></div><div class="bet-row" id="wallRow"><button class="chip" data-wall="gradient" onclick="setWall('gradient')">Градиент</button><button class="chip" data-wall="banner" onclick="setWall('banner')">Баннер</button><button class="chip" data-wall="plain" onclick="setWall('plain')">Минимум</button></div></div><div class="gridcards"><div class="tile" onclick="go('arena')"><div class="ico">🎯</div><b>Арена</b><small>Соревнование до 10 игроков</small></div><div class="tile" onclick="go('career')"><div class="ico">💻</div><b>IT-карьера</b><small>Задания и опыт</small></div><div class="tile" onclick="go('trade')"><div class="ico">📈</div><b>Трейдинг</b><small>Курс и портфель</small></div><div class="tile" onclick="go('events')"><div class="ico">🎄</div><b>Ивенты</b><small>Сезонные активности</small></div><div class="tile" onclick="go('nft')"><div class="ico">🖼️</div><b>NFT-коллекция</b><small>Твои цифровые предметы</small></div><div class="tile" onclick="toast('Команды: /зп · /работа · /трейдинг · Галочки')"><div class="ico">📚</div><b>Команды</b><small>Все возможности бота</small></div></div></section>
-<section id="arena" class="page"><div class="panel"><h2>🔐 Режим приглашения</h2><p class="muted" id="arenaRoomInfo">Общая арена. Создай приватную комнату и отправь ссылку или код друзьям.</p><div class="row"><button class="btn" onclick="createPrivArena()">Создать приватную</button><button class="btn ghost" onclick="leaveRoomMode()">Общая арена</button></div><div class="row" style="margin-top:8px"><input id="roomCodeInput" placeholder="Код комнаты" style="text-transform:uppercase"><button class="btn green" onclick="joinRoomCode()">Войти по коду</button></div><button class="btn ghost hide" id="copyInviteBtn" onclick="copyInvite()">📋 Скопировать приглашение</button></div><div class="panel arena-panel"><div class="arena-top"><div><div class="eyebrow">БАНК</div><div class="arena-bank" id="arenaBank">0 <small>RCOIN</small></div></div><div class="arena-count"><b id="arenaCount">0/10</b>игроков</div></div><div class="arena-square" id="arenaSquare"><div class="arena-sectors" id="arenaSectors"></div><div class="arena-players" id="arenaPlayersBox"></div><div class="arena-center" id="arenaCenter">ARENA</div><div class="arena-ball" id="arenaBall"></div></div><div class="status" id="arenaStatus">Подключаем арену…</div><p class="muted" id="arenaHint" style="text-align:center">Любая ставка от 1 RCOIN. Победитель забирает банк минус 10%.</p><div class="betbar"><span class="muted">Твоя ставка</span><span class="muted" id="arenaYourBet">—</span></div><input id="arenaBetInput" class="bet-input" type="number" min="1" step="1" value="10000" inputmode="numeric" oninput="setArenaBet(Number(this.value))"><div class="bet-row" id="betRow"><button class="chip on" data-bet="10000" onclick="setArenaBet(10000,1)">10к</button><button class="chip" data-bet="100000" onclick="setArenaBet(100000,1)">100к</button><button class="chip" data-bet="1000000" onclick="setArenaBet(1000000,1)">1кк</button></div><div class="betbar"><span class="muted">Твой цвет</span><span class="muted" id="arenaYourColor">—</span></div><div class="color-picks" id="colorPicks"><button class="color-pick selected" data-color="#ff8a3d" style="--c:#ff8a3d" onclick="setArenaColor('#ff8a3d')"></button><button class="color-pick" data-color="#3d9bff" style="--c:#3d9bff" onclick="setArenaColor('#3d9bff')"></button><button class="color-pick" data-color="#35d07f" style="--c:#35d07f" onclick="setArenaColor('#35d07f')"></button><button class="color-pick" data-color="#b06bff" style="--c:#b06bff" onclick="setArenaColor('#b06bff')"></button><button class="color-pick" data-color="#ffd23d" style="--c:#ffd23d" onclick="setArenaColor('#ffd23d')"></button><button class="color-pick" data-color="#ff5c5c" style="--c:#ff5c5c" onclick="setArenaColor('#ff5c5c')"></button><button class="color-pick" data-color="#2de2e6" style="--c:#2de2e6" onclick="setArenaColor('#2de2e6')"></button><button class="color-pick" data-color="#c98bff" style="--c:#c98bff" onclick="setArenaColor('#c98bff')"></button><button class="color-pick" data-color="#8dff6b" style="--c:#8dff6b" onclick="setArenaColor('#8dff6b')"></button><button class="color-pick" data-color="#ff7ab8" style="--c:#ff7ab8" onclick="setArenaColor('#ff7ab8')"></button><button class="color-pick" data-color="#111111" style="--c:#111111" title="Premium" onclick="setArenaColor('#111111')"></button></div><button class="btn" id="joinBtn" onclick="arenaJoin()">Войти в лобби</button><button class="btn ghost hide" id="leaveBtn" onclick="arenaLeave()">Покинуть лобби</button><button class="btn green hide" id="addBetBtn" onclick="arenaAdd()">Добавить к ставке</button></div><div class="panel"><h2>Участники</h2><div class="players" id="players"><p class="muted">Пока никого нет.</p></div></div><div class="panel"><h2>Последние победители</h2><div id="arenaHistory" class="muted">Пока нет завершённых раундов.</div></div><div class="panel"><h2>Подарки в арене</h2><p class="muted">Выбери NFT-фото для аватара в арене.</p><div class="gift-grid" id="arenaGifts"><p class="muted">Загрузка…</p></div><button class="btn ghost" onclick="setArenaGift('')">Сбросить аватар</button></div><div class="panel"><h2>Как это работает</h2><p class="muted">Собери до 10 игроков. Когда в лобби два и более участника, начинается отсчёт 15 секунд. Шарик катится по полю и останавливается на победителе: шанс пропорционален ставке. Победитель забирает банк, 10% уходит в казну. Любая ставка от 1 RCOIN.</p></div></section>
+<header class="top"><div class="brand">RUBIN<span>·</span>BOT</div><div class="wallet"><small>RUBIN</small><span id="topBal">—</span></div></header>
+<section class="hero"><img class="hero-art" id="heroArt" src="/banner" alt="" onerror="this.remove()"><div class="eyebrow">ТВОЙ ИГРОВОЙ СЧЁТ</div><div class="balance" id="heroBal">— <small>RUBIN</small></div><div class="subline">Нажми на моно-строку ниже, чтобы скопировать баланс</div><button class="copy" id="copyBal" onclick="copyBalance()">·····················</button><div class="actions"><button class="action" onclick="sendBotAction('bonus')">🎁 Бонус</button><button class="action" onclick="sendBotAction('daily')">📅 Ежедневный</button><button class="action" onclick="go('career')">💼 Заработать</button></div></section>
+<div class="stats"><div class="stat"><span>🎮 Сыграно игр</span><b id="games">—</b></div><div class="stat"><span>🏅 Ранг</span><b id="rank">—</b></div><div class="stat"><span>⚔️ Победы в дуэлях</span><b id="wins">—</b></div><div class="stat"><span>📉 Проиграно RUBIN</span><b id="lost">—</b></div></div>
+<section id="home" class="page active"><div class="panel"><div class="profile-head"><img id="profilePhoto" class="profile-photo" src="" alt="Аватар"><div><h2 id="playerName">Игрок</h2><div class="muted" id="profileRank">Профиль RUBIN</div></div></div><div id="badges"></div><p class="muted" style="margin-top:10px">Твои достижения и статус отображаются здесь. Управление галочками — команда «Галочки» в боте.</p></div><div class="panel"><h2>Тема и обои</h2><div class="theme-row" id="themeRow"><button class="theme-chip" data-theme="dark" onclick="setTheme('dark')">Тёмная</button><button class="theme-chip" data-theme="blue" onclick="setTheme('blue')">Синяя</button><button class="theme-chip" data-theme="purple" onclick="setTheme('purple')">Фиолет</button><button class="theme-chip" data-theme="green" onclick="setTheme('green')">Зелёная</button></div><div class="bet-row" id="wallRow"><button class="chip" data-wall="gradient" onclick="setWall('gradient')">Градиент</button><button class="chip" data-wall="banner" onclick="setWall('banner')">Баннер</button><button class="chip" data-wall="plain" onclick="setWall('plain')">Минимум</button></div></div><div class="gridcards"><div class="tile" onclick="go('arena')"><div class="ico">🎯</div><b>Арена</b><small>Соревнование до 10 игроков</small></div><div class="tile" onclick="go('career')"><div class="ico">💻</div><b>IT-карьера</b><small>Задания и опыт</small></div><div class="tile" onclick="go('trade')"><div class="ico">📈</div><b>Трейдинг</b><small>Курс и портфель</small></div><div class="tile" onclick="go('events')"><div class="ico">🎄</div><b>Ивенты</b><small>Сезонные активности</small></div><div class="tile" onclick="go('nft')"><div class="ico">🖼️</div><b>NFT-коллекция</b><small>Твои цифровые предметы</small></div><div class="tile" onclick="toast('Команды: /зп · /работа · /трейдинг · Галочки')"><div class="ico">📚</div><b>Команды</b><small>Все возможности бота</small></div></div></section>
+<section id="arena" class="page"><div class="panel arena-panel"><div class="arena-top"><div><div class="eyebrow">БАНК</div><div class="arena-bank" id="arenaBank">0 <small>RUBIN</small></div></div><div class="arena-count"><b id="arenaCount">0/10</b>игроков</div></div><div class="arena-square" id="arenaSquare"><div class="arena-sectors" id="arenaSectors"></div><div class="arena-players" id="arenaPlayersBox"></div><div class="arena-center" id="arenaCenter">ARENA</div><div class="arena-ball" id="arenaBall"></div></div><div class="status" id="arenaStatus">Подключаем арену…</div><p class="muted" id="arenaHint" style="text-align:center">Любая ставка от 1 RUBIN. Победитель забирает банк минус 10%.</p><div class="betbar"><span class="muted">Твоя ставка</span><span class="muted" id="arenaYourBet">—</span></div><input id="arenaBetInput" class="bet-input" type="number" min="1" step="1" value="10000" inputmode="numeric" oninput="setArenaBet(Number(this.value))"><div class="bet-row" id="betRow"><button class="chip on" data-bet="10000" onclick="setArenaBet(10000,1)">10к</button><button class="chip" data-bet="100000" onclick="setArenaBet(100000,1)">100к</button><button class="chip" data-bet="1000000" onclick="setArenaBet(1000000,1)">1кк</button></div><div class="betbar"><span class="muted">Твой цвет</span><span class="muted" id="arenaYourColor">—</span></div><div class="color-picks" id="colorPicks"><button class="color-pick selected" data-color="#ff8a3d" style="--c:#ff8a3d" onclick="setArenaColor('#ff8a3d')"></button><button class="color-pick" data-color="#3d9bff" style="--c:#3d9bff" onclick="setArenaColor('#3d9bff')"></button><button class="color-pick" data-color="#35d07f" style="--c:#35d07f" onclick="setArenaColor('#35d07f')"></button><button class="color-pick" data-color="#b06bff" style="--c:#b06bff" onclick="setArenaColor('#b06bff')"></button><button class="color-pick" data-color="#ffd23d" style="--c:#ffd23d" onclick="setArenaColor('#ffd23d')"></button><button class="color-pick" data-color="#ff5c5c" style="--c:#ff5c5c" onclick="setArenaColor('#ff5c5c')"></button><button class="color-pick" data-color="#2de2e6" style="--c:#2de2e6" onclick="setArenaColor('#2de2e6')"></button><button class="color-pick" data-color="#c98bff" style="--c:#c98bff" onclick="setArenaColor('#c98bff')"></button><button class="color-pick" data-color="#8dff6b" style="--c:#8dff6b" onclick="setArenaColor('#8dff6b')"></button><button class="color-pick" data-color="#ff7ab8" style="--c:#ff7ab8" onclick="setArenaColor('#ff7ab8')"></button><button class="color-pick" data-color="#111111" style="--c:#111111" title="Premium" onclick="setArenaColor('#111111')"></button></div><button class="btn" id="joinBtn" onclick="arenaJoin()">Войти в лобби</button><button class="btn ghost hide" id="leaveBtn" onclick="arenaLeave()">Покинуть лобби</button><button class="btn green hide" id="addBetBtn" onclick="arenaAdd()">Добавить к ставке</button></div><div class="panel"><h2>Участники</h2><div class="players" id="players"><p class="muted">Пока никого нет.</p></div></div><div class="panel"><h2>Последние победители</h2><div id="arenaHistory" class="muted">Пока нет завершённых раундов.</div></div><div class="panel"><h2>Подарки в арене</h2><p class="muted">Выбери NFT-фото для аватара в арене.</p><div class="gift-grid" id="arenaGifts"><p class="muted">Загрузка…</p></div><button class="btn ghost" onclick="setArenaGift('')">Сбросить аватар</button></div><div class="panel"><h2>Как это работает</h2><p class="muted">Собери до 10 игроков. Когда в лобби два и более участника, начинается отсчёт 15 секунд. Шарик катится по полю и останавливается на победителе: шанс пропорционален ставке. Победитель забирает банк, 10% уходит в казну. Любая ставка от 1 RUBIN.</p></div></section>
 <section id="career" class="page"><div class="panel"><h2>💻 IT-карьера <span class="badge" id="jobStage">Стажёр</span></h2><div class="stats"><div class="stat"><span>Уровень</span><b id="jobLevel">1</b></div><div class="stat"><span>Опыт</span><b id="jobXp">0 XP</b></div><div class="stat"><span>Заработано</span><b id="jobCoins">0</b></div><div class="stat"><span>Заданий</span><b id="jobTasks">0</b></div></div><p class="muted" id="jobCooldown">Выполняй задания, повышай уровень и открывай новые должности.</p><button class="btn green" id="taskBtn" onclick="doTask()">🚀 Получить IT-задание</button></div><div class="panel"><h2>💼 Зарплата за активность</h2><p class="muted">Пиши сообщения в групповых чатах. Команда /зп покажет начисление и позволит забрать ежедневную зарплату.</p><button class="btn ghost" onclick="toast('Открой чат с ботом и отправь /зп')">Как получить зарплату</button></div></section>
-<section id="trade" class="page"><div class="panel"><h2>📈 RCOIN MARKET <span class="badge">LIVE</span></h2><div class="row"><div><div class="muted">Текущий курс v-RCOIN</div><div class="price" id="price">—</div></div><div style="text-align:right"><div class="muted">Изменение</div><b id="change">—</b></div></div><canvas id="chart" class="chart" width="640" height="190"></canvas><p class="muted" style="margin-top:8px">Внутриигровой симулятор курса. Это не реальные деньги и не финансовый инструмент.</p></div><div class="panel"><h2>💼 Портфель</h2><div class="stats"><div class="stat"><span>v-RCOIN</span><b id="holding">0</b></div><div class="stat"><span>Стоимость</span><b id="value">0</b></div><div class="stat"><span>Вложено</span><b id="invested">0</b></div><div class="stat"><span>Результат</span><b id="profit">0</b></div></div></div><div class="panel"><h2>Обмен</h2><input id="amount" type="number" min="1000" step="1000" value="100000" placeholder="Сумма RCOIN"><div class="trade-buttons" style="margin-top:10px"><button class="btn green" onclick="buy()">🟢 Купить</button><button class="btn red" onclick="sell()">🔴 Продать всё</button></div></div></section>
-<section id="events" class="page"><div class="panel"><h2>⛄ СНЕЖНЫЙ МАРАФОН <span class="badge">DAILY TOP 3</span></h2><div class="stats"><div class="stat"><span>Снежки</span><b id="snowballs">0</b></div><div class="stat"><span>Снеговики сегодня</span><b id="snowmen">0</b></div></div><p class="muted">Собирай снежки каждые 20 секунд. Из 20 снежков можно слепить снеговика. Топ-3 дня получают случайную награду из казны от 1 до 10 млрд RCOIN, если средств достаточно.</p><div class="row"><button class="btn" onclick="snowCollect()">❄️ Собрать снежки</button><button class="btn green" onclick="snowBuild()">☃️ Слепить</button></div><div class="panel"><h2>🏆 Рейтинг дня</h2><div id="snowTop" class="muted">Загрузка рейтинга…</div></div></div><div class="panel"><h2>🎄 СЕЗОННЫЕ ИВЕНТЫ</h2><p class="muted">Собирай коллекционные предметы, выполняй задания и открывай награды. Новогодние эмодзи доступны в сообщениях бота при поддержке Telegram Premium Emoji.</p><div class="gridcards" style="margin-top:12px"><div class="tile"><div class="ico">❄️</div><b>Снежный марафон</b><small>Ежедневные задания</small></div><div class="tile"><div class="ico">🎅</div><b>Помощь Санте</b><small>Сезонная цепочка</small></div><div class="tile"><div class="ico">🐻‍❄️</div><b>Полярная коллекция</b><small>Собери предметы</small></div><div class="tile"><div class="ico">🎁</div><b>NFT-чеканка</b><small>Создай предмет в коллекцию</small></div></div><button class="btn" onclick="toast('Открой в боте команду «ивенты» для полного списка заданий')">Открыть задания в боте</button></div></section>
-<section id="nft" class="page"><div class="panel"><h2>🖼️ NFT-коллекция <span class="muted" id="nftCount">0 предметов</span></h2><p class="muted">Твои сгенерированные цифровые предметы и коллекционные изображения.</p><div class="gridcards" id="nftGrid" style="margin-top:12px"><p class="muted">Загружаем коллекцию…</p></div><button class="btn" onclick="mintNft()">✨ Создать NFT · 10 000 RCOIN</button></div></section>
-<section id="mining" class="page"><div class="panel" style="text-align:center"><h2>⛏ Майнинг</h2><div class="mine-disc"><div class="ruby"></div></div><div class="tc-amount"><b id="minePending">0</b> <span>RCOIN</span></div><div class="tc-meta"><span id="mineRate">0</span> RCOIN в сутки · серверы работают 30 дней</div><button class="btn green" onclick="mineCollect()">Снять в баланс</button></div><div class="panel"><h2>Серверы</h2><div id="mineShop"><p class="muted">Загрузка…</p></div></div><div class="panel"><h2>Донат и Premium</h2><p class="muted">1 ⭐ = 10 000 000 RCOIN, от 10 ⭐. Premium: галочка, ранг «Лудоман», +50% к выигрышу.</p><div class="row"><button class="btn" onclick="payStars('don',10)">10 ⭐ → 100кк</button><button class="btn" onclick="payStars('don',100)">100 ⭐ → 1ккк</button></div><button class="btn ghost" onclick="payStars('prem')">💎 Premium · 100 ⭐</button></div></section>
-<section id="archive" class="page"><div class="panel"><h2>◍ Апгрейдер</h2><p class="muted">Добавь до 5 NFT — чем реже, тем выше шанс. Победа: подарок из архива. Провал: NFT уходят в архив.</p><div class="eyebrow" style="text-align:center;margin-top:12px">Улучшить на</div><div class="bet-row" id="upgTargetRow" style="justify-content:center;margin:6px 0 2px"><button class="chip on" data-t="" onclick="setUpgTarget('')">Любая</button><button class="chip" data-t="common" onclick="setUpgTarget('common')">Обычная</button><button class="chip" data-t="uncommon" onclick="setUpgTarget('uncommon')">Необычная</button><button class="chip" data-t="rare" onclick="setUpgTarget('rare')">Редкая</button><button class="chip" data-t="epic" onclick="setUpgTarget('epic')">Эпик</button><button class="chip" data-t="legendary" onclick="setUpgTarget('legendary')">Легенда</button></div><div class="upg-wheel" id="upgWheel"><div class="upg-needle" id="upgNeedle"></div><div class="upg-chance" id="upgChance">0%</div></div><div class="upg-stake" id="upgStake">Выбери до 5 NFT</div><button class="btn ghost" id="upgAddBtn" onclick="toggleUpgInv()">＋ Добавить подарок</button><div id="upgInv" class="hide" style="margin-top:12px"><div class="gridcards upg-pick" id="upgPick"><p class="muted">Загрузка…</p></div><button class="btn green" onclick="toggleUpgInv(false)">Добавить в круг</button></div><div class="status" id="upgStatus">Крути на удачу</div><button class="btn green hide" id="wdBtn" onclick="withdrawNft()">📤 Вывести в Telegram · 50к</button><button class="btn" id="upgBtn" onclick="upgSpin()" disabled>Крутить</button></div><div class="panel"><h2>🎁 NFT-архив <span class="muted" id="archCount">0 NFT</span></h2><p class="muted">Пополнить архив: передай NFT на @rubinarxiv командой «передать» или «в архив #id».</p><div class="gridcards" id="archGrid"><p class="muted">Загрузка…</p></div></div></section>
-</main><nav class="nav"><button class="active" data-page="home" onclick="go('home')"><i>⌂</i>Главная</button><button data-page="arena" onclick="go('arena')"><i>◉</i>Арена</button><button data-page="career" onclick="go('career')"><i>⌘</i>Работа</button><button data-page="trade" onclick="go('trade')"><i>↗</i>Трейдинг</button><button data-page="events" onclick="go('events')"><i>✧</i>Ивенты</button><button data-page="mining" onclick="go('mining')"><i>⛏</i>Майнинг</button><button data-page="archive" onclick="go('archive')"><i>◍</i>Апгрейд</button></nav><div class="toast" id="toast"></div>
+<section id="trade" class="page"><div class="panel"><h2>📈 RUBIN MARKET <span class="badge">LIVE</span></h2><div class="row"><div><div class="muted">Текущий курс v-RUBIN</div><div class="price" id="price">—</div></div><div style="text-align:right"><div class="muted">Изменение</div><b id="change">—</b></div></div><canvas id="chart" class="chart" width="640" height="190"></canvas><p class="muted" style="margin-top:8px">Внутриигровой симулятор курса. Это не реальные деньги и не финансовый инструмент.</p></div><div class="panel"><h2>💼 Портфель</h2><div class="stats"><div class="stat"><span>v-RUBIN</span><b id="holding">0</b></div><div class="stat"><span>Стоимость</span><b id="value">0</b></div><div class="stat"><span>Вложено</span><b id="invested">0</b></div><div class="stat"><span>Результат</span><b id="profit">0</b></div></div></div><div class="panel"><h2>Обмен</h2><input id="amount" type="number" min="1000" step="1000" value="100000" placeholder="Сумма RUBIN"><div class="trade-buttons" style="margin-top:10px"><button class="btn green" onclick="buy()">🟢 Купить</button><button class="btn red" onclick="sell()">🔴 Продать всё</button></div></div></section>
+<section id="events" class="page"><div class="panel"><h2>⛄ СНЕЖНЫЙ МАРАФОН <span class="badge">DAILY TOP 3</span></h2><div class="stats"><div class="stat"><span>Снежки</span><b id="snowballs">0</b></div><div class="stat"><span>Снеговики сегодня</span><b id="snowmen">0</b></div></div><p class="muted">Собирай снежки каждые 20 секунд. Из 20 снежков можно слепить снеговика. Топ-3 дня получают случайную награду из казны от 1 до 10 млрд RUBIN, если средств достаточно.</p><div class="row"><button class="btn" onclick="snowCollect()">❄️ Собрать снежки</button><button class="btn green" onclick="snowBuild()">☃️ Слепить</button></div><div class="panel"><h2>🏆 Рейтинг дня</h2><div id="snowTop" class="muted">Загрузка рейтинга…</div></div></div><div class="panel"><h2>🎄 СЕЗОННЫЕ ИВЕНТЫ</h2><p class="muted">Собирай коллекционные предметы, выполняй задания и открывай награды. Новогодние эмодзи доступны в сообщениях бота при поддержке Telegram Premium Emoji.</p><div class="gridcards" style="margin-top:12px"><div class="tile"><div class="ico">❄️</div><b>Снежный марафон</b><small>Ежедневные задания</small></div><div class="tile"><div class="ico">🎅</div><b>Помощь Санте</b><small>Сезонная цепочка</small></div><div class="tile"><div class="ico">🐻‍❄️</div><b>Полярная коллекция</b><small>Собери предметы</small></div><div class="tile"><div class="ico">🎁</div><b>NFT-чеканка</b><small>Создай предмет в коллекцию</small></div></div><button class="btn" onclick="toast('Открой в боте команду «ивенты» для полного списка заданий')">Открыть задания в боте</button></div></section>
+<section id="nft" class="page"><div class="panel"><h2>🖼️ NFT-коллекция <span class="muted" id="nftCount">0 предметов</span></h2><p class="muted">Твои сгенерированные цифровые предметы и коллекционные изображения.</p><div class="gridcards" id="nftGrid" style="margin-top:12px"><p class="muted">Загружаем коллекцию…</p></div><button class="btn" onclick="mintNft()">✨ Создать NFT · 10 000 RUBIN</button></div></section>
+<section class="page" id="history"><div class="panel"><h2>История рубинов <span class="badge">Архив</span></h2><p class="muted">Все изменения баланса, включая операции администратора и игры.</p><div id="balanceHistory" class="muted">Загрузка истории…</div></div></section></main><nav class="nav"><button class="active" data-page="home" onclick="go('home')"><i>⌂</i>Главная</button><button data-page="arena" onclick="go('arena')"><i>◉</i>Арена</button><button data-page="career" onclick="go('career')"><i>⌘</i>Работа</button><button data-page="trade" onclick="go('trade')"><i>↗</i>Трейдинг</button><button data-page="events" onclick="go('events')"><i>✧</i>Ивенты</button><button data-page="history" onclick="go('history')"><i>◷</i>Архив</button></nav><div class="toast" id="toast"></div>
 <script>
 
 // Original RUBIN line icons, drawn as compact SVG paths.
@@ -6261,8 +6229,9 @@ const tg=window.Telegram&&Telegram.WebApp;if(tg){try{tg.ready();tg.expand();tg.s
 const INIT=tg?tg.initData:"",TU=tg?.initDataUnsafe?.user||{},$=id=>document.getElementById(id),fmt=n=>Math.floor(Number(n)||0).toLocaleString('en-US').replace(/,/g,"'");let ME=null,AS=null,AT=0,TS=null,tradeTimer=null,arenaTimer=null,arenaColor='#ff8a3d',arenaAvatar='';
 async function api(p,b={}){try{const r=await fetch('/api/'+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({init:INIT,photo_url:TU.photo_url||'',display_name:[TU.first_name,TU.last_name].filter(Boolean).join(' '),...b})});return await r.json()}catch(e){return{ok:false,err:'Нет соединения с сервером'}}}
 function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>e.classList.remove('show'),2600)}function haptic(){try{tg.HapticFeedback.impactOccurred('light')}catch(e){}}
-function go(p){document.querySelectorAll('.page').forEach(e=>e.classList.toggle('active',e.id===p));document.querySelectorAll('.nav button').forEach(e=>e.classList.toggle('active',e.dataset.page===p));if(p==='arena'){startArena();loadArenaGifts()}if(p==='trade')startTrade();if(p==='career')loadCareer();if(p==='nft')loadNft();if(p==='events')loadSnowman();if(p==='mining')loadMining();if(p==='archive')loadArchive()}
-function setBalance(v){const x=fmt(v);$('topBal').textContent=x;$('heroBal').innerHTML=x+' <small>RCOIN</small>';$('copyBal').textContent=x}
+async function loadBalanceHistory(){const el=$('balanceHistory');if(!el)return;const j=await api('balance_history');if(!j.ok){el.textContent='Не удалось загрузить архив';return}if(!j.items.length){el.textContent='Новых операций пока нет';return}el.innerHTML='';j.items.forEach(t=>{const row=document.createElement('div');row.className='snowman-score';const left=document.createElement('span');const date=document.createElement('small');date.className='muted';date.textContent=new Date(Number(t.created_at)*1000).toLocaleString();const title=document.createElement('b');title.textContent=t.reason==='balance_update'?'Изменение баланса':'Операция';left.append(title,date);const right=document.createElement('b');right.textContent=(Number(t.delta)>0?'+':'')+Number(t.delta).toLocaleString('ru-RU')+' RUBIN';right.style.color=Number(t.delta)>=0?'#49d6a0':'#ff7186';row.append(left,right);el.append(row)})}
+function go(p){document.querySelectorAll('.page').forEach(e=>e.classList.toggle('active',e.id===p));document.querySelectorAll('.nav button').forEach(e=>e.classList.toggle('active',e.dataset.page===p));if(p==='arena'){startArena();loadArenaGifts()}if(p==='trade')startTrade();if(p==='career')loadCareer();if(p==='nft')loadNft();if(p==='events')loadSnowman();if(p==='history')loadBalanceHistory()}
+function setBalance(v){const x=fmt(v);$('topBal').textContent=x;$('heroBal').innerHTML=x+' <small>RUBIN</small>';$('copyBal').textContent=x}
 async function copyBalance(){const value=ME?Number(ME.balance||0).toLocaleString('en-US').replace(/,/g,"'"):'0';try{await navigator.clipboard.writeText(value);toast('Баланс '+value+' скопирован')}catch(e){toast('Баланс: '+value)}}
 function sendBotAction(action){if(!tg||typeof tg.sendData!=='function'){toast('Открой приложение через кнопку бота в Telegram');return}try{tg.sendData(action)}catch(e){toast('Не удалось передать действие боту')}}
 async function loadMe(){if(!INIT){$('arenaStatus').textContent='Открой веб-приложение через меню бота в Telegram';return}const j=await api('me');if(!j.ok)return toast(j.err||'Не удалось загрузить профиль');ME=j;setBalance(j.balance);$('playerName').textContent=j.name||'Игрок';$('profileRank').textContent=j.rank||'Новичок';const ph=$('profilePhoto');const pv=j.nft_profile_url||j.photo_url||TU.photo_url||'';if(pv){ph.src=pv;ph.style.display='block'}else{ph.style.display='none'}const ha=$('heroArt');if(ha&&j.nft_balance_url)ha.src=j.nft_balance_url;$('games').textContent=fmt(j.games);$('rank').textContent=j.rank||'Новичок';$('wins').textContent=fmt(j.wins);$('lost').textContent=fmt(j.lost);$('badges').innerHTML=(j.badges||[]).map(x=>typeof x==='string'?'<span class="badge">'+safe(x)+'</span>':'<span class="badge">'+(x.emoji_id?'<img class="ce" src="/emoji/'+x.emoji_id+'.webp" alt="" onerror="this.remove()"> ':'')+safe(x.title||x.role||'')+'</span>').join('')||'<span class="muted">Пока нет выбранных галочек</span>'}
@@ -6299,7 +6268,7 @@ if(ph==='rolling'){
   if(BY>100-R){BY=100-R;BVY=-Math.abs(BVY)*(.9+Math.random()*.15);BVX+=(Math.random()-.5)*.3;bounceRing(BX,BY)}
  }
  if(Math.random()<.035){BVX+=(Math.random()-.5)*.22;BVY+=(Math.random()-.5)*.22}
- const prog=AS.roll_total?Math.min(1,(AS.roll_elapsed+(performance.now()-AT)/1000)/AS.roll_total):0;const sp=Math.hypot(BVX,BVY);const tgt=Math.max(.16,1.25*Math.pow(1-prog,1.7));if(sp>0){const kk=1+(tgt/sp-1)*.07;BVX*=kk;BVY*=kk}
+ const sp=Math.hypot(BVX,BVY);if(sp>1.35){BVX*=1.35/sp;BVY*=1.35/sp}
  BANG+=sp*dt*.4;setBall(BX,BY);trailTick();
 }else if(ph==='done'&&AS.winner_idx>=0){
  if(BSTATE!=='done'){
@@ -6307,25 +6276,25 @@ if(ph==='rolling'){
   const tx=50+Math.cos(a*Math.PI/180)*rad,ty=50+Math.sin(a*Math.PI/180)*rad;
   const dx=tx-BX,dy=ty-BY,dist=Math.hypot(dx,dy);
   const mx=BX+dx*.5-dy*.16,my=BY+dy*.5+dx*.16;
-  BLAND={t0:performance.now(),dur:Math.max(2800,Math.min(4400,dist*95)),from:{x:BX,y:BY},ctrl:{x:mx,y:my},to:{x:tx,y:ty}};
+  BLAND={t0:performance.now(),dur:Math.max(950,Math.min(1600,dist*48)),from:{x:BX,y:BY},ctrl:{x:mx,y:my},to:{x:tx,y:ty}};
   b.classList.remove('win');b.classList.add('live');b.style.transition='none';
  }
- if(BLAND){const k=Math.min(1,(performance.now()-BLAND.t0)/BLAND.dur);const e=1-Math.pow(1-k,2.6);const u=1-e;BX=u*u*BLAND.from.x+2*u*e*BLAND.ctrl.x+e*e*BLAND.to.x;BY=u*u*BLAND.from.y+2*u*e*BLAND.ctrl.y+e*e*BLAND.to.y;setBall(BX,BY);trailTick();if(k>=1){const ex=BLAND.to.x,ey=BLAND.to.y;BLAND=null;BX=ex;BY=ey;setBall(BX,BY);b.classList.add('win');bounceRing(BX,BY);arenaFinish(ex,ey)}}
+ if(BLAND){const k=Math.min(1,(performance.now()-BLAND.t0)/BLAND.dur);const e=1-Math.pow(1-k,3);const u=1-e;BX=u*u*BLAND.from.x+2*u*e*BLAND.ctrl.x+e*e*BLAND.to.x;BY=u*u*BLAND.from.y+2*u*e*BLAND.ctrl.y+e*e*BLAND.to.y;setBall(BX,BY);trailTick();if(k>=1){const ex=BLAND.to.x,ey=BLAND.to.y;BLAND=null;BX=ex;BY=ey;setBall(BX,BY);b.classList.add('win');bounceRing(BX,BY)}}
 }else{
- if(BSTATE!==ph){BSTATE=ph;BLAND=null;BTRAIL=[];b.classList.remove('win');b.classList.remove('live');b.style.transition='left .45s ease,top .45s ease';hideTrails();arenaFinishReset()}
+ if(BSTATE!==ph){BSTATE=ph;BLAND=null;BTRAIL=[];b.classList.remove('win');b.classList.remove('live');b.style.transition='left .45s ease,top .45s ease';hideTrails()}
  const t=performance.now()/1000;const rad=ph==='countdown'?9:0;BX=50+Math.cos(t*1.5)*rad;BY=50+Math.sin(t*1.5)*rad;BANG+=dt*.02;setBall(BX,BY);
 }}
 function ballLoop(t){const dt=Math.min(50,t-_bt||16);_bt=t;renderBall(dt);requestAnimationFrame(ballLoop)}requestAnimationFrame(ballLoop);
-function renderArena(){if(!AS)return;const n=AS.players.length,ph=AS.phase;const left=Math.max(0,AS.cd_left-(performance.now()-AT)/1000);$('arenaSquare').classList.toggle('many',n>4);$('arenaSquare').classList.toggle('dense',n>6);$('arenaCount').textContent=n+'/'+AS.max;$('arenaBank').innerHTML=fmt(AS.pool)+' <small>RCOIN</small>';let title=ph==='idle'?'Лобби свободно':ph==='waiting'?'Ожидаем второго игрока':ph==='countdown'?'Старт через '+Math.ceil(left)+' сек.':ph==='rolling'?'Шарик катится по полю…':'Раунд завершён';if(ph==='done'&&AS.winner_idx>=0)title='Победитель: '+AS.players[AS.winner_idx].name;$('arenaStatus').textContent=title;$('arenaHint').textContent=ph==='idle'?(AS.free?'Вход бесплатный. Собери до 10 участников.':'Каждый выбирает свою ставку. Победитель забирает банк минус 10%.'):ph==='waiting'?'Нужен ещё один игрок — затем начнётся отсчёт 15 секунд.':AS.free?'У каждого равные шансы. Победитель получает 25 XP.':'Шанс пропорционален ставке. Победитель забирает '+fmt(AS.prize)+' RCOIN.';$('joinBtn').classList.toggle('hide',AS.you||!['idle','waiting','countdown'].includes(ph));$('addBetBtn').classList.toggle('hide',!(AS.you&&['waiting','countdown'].includes(ph)));$('joinBtn').disabled=!['idle','waiting','countdown'].includes(ph);$('leaveBtn').classList.toggle('hide',!(AS.you&&ph==='waiting'));$('arenaYourBet').textContent=AS.you?(AS.your_bet?fmt(AS.your_bet)+' RCOIN':'бесплатно'):'—';const meP=AS.players.find(p=>p.you);if(meP)arenaColor=meP.color;$('arenaYourColor').textContent=meP?meP.color:'—';document.querySelectorAll('#colorPicks .color-pick').forEach(c=>{const col=c.dataset.color;const used=AS.players.some(p=>p.color===col&&!p.you);c.disabled=!!meP||used;c.classList.toggle('selected',col===arenaColor)});const locked=!['idle','waiting','countdown'].includes(ph);const bi=$('arenaBetInput');if(bi){bi.disabled=locked}document.querySelectorAll('#betRow .chip').forEach(c=>{const v=Number(c.dataset.bet);c.disabled=locked;c.classList.toggle('on',!locked&&v===arenaBet)});const box=$('arenaPlayersBox');box.innerHTML='';AS.players.forEach((p,i)=>{const a=apAngle(i,n),rad=n===1?0:30,x=50+Math.cos(a*Math.PI/180)*rad,y=50+Math.sin(a*Math.PI/180)*rad;const d=document.createElement('div');d.className='arena-player'+(p.you?' you':'')+((ph==='done'&&AS.winner_idx===i)?' win':'');d.style.left=x+'%';d.style.top=y+'%';d.style.setProperty('--c',p.color);const av=document.createElement('div');av.className='ap-ava';const sp=document.createElement('span');if(p.avatar){const im=document.createElement('img');im.src=p.avatar;im.alt='';im.onerror=()=>{im.remove();sp.textContent=(p.name||'?').slice(0,1).toUpperCase()};sp.append(im)}else sp.textContent=(p.name||'?').slice(0,1).toUpperCase();av.append(sp);const b=document.createElement('b');b.textContent=p.name;const sm=document.createElement('small');sm.textContent=(AS.free?'бесплатно':fmt(p.bet)+' RCOIN')+' · '+p.pct+'%';d.append(av,b,sm);box.append(d)});arenaSectors();$('arenaCenter').textContent=ph==='countdown'?String(Math.ceil(left)):ph==='rolling'?'...':'ARENA';const list=$('players');list.innerHTML='';if(!n)list.innerHTML='<p class="muted">Пока никого нет.</p>';AS.players.forEach(p=>{const d=document.createElement('div');d.className='player';const a=document.createElement('div');a.className='avatar';a.style.background=p.color;if(p.avatar){const im=document.createElement('img');im.src=p.avatar;im.alt='';im.style.cssText='width:35px;height:35px;border-radius:50%;object-fit:cover';a.append(im)}else{a.textContent=(p.name||'?').slice(0,1).toUpperCase()}const t=document.createElement('div');t.innerHTML='<b>'+safe(p.name)+'</b><small>'+(AS.free?'бесплатно':fmt(p.bet)+' RCOIN')+' · '+safe(String(p.pct||0))+'% шанс</small>';d.append(a,t);list.append(d)});$('arenaHistory').textContent=AS.history?.length?AS.history.map(x=>x.name+' · '+x.reward).join('  •  '):'Пока нет завершённых раундов'}
-async function pollArena(){if(!INIT)return;const j=await api('arena',{room:ARENA_ROOM});if(j.ok){AS=j.state;AT=performance.now();renderArena()}else if(ARENA_ROOM){ARENA_ROOM='';AS=null;roomUi();toast(j.err||'Комната закрыта')}arenaTimer=setTimeout(pollArena,AS&&['countdown','rolling'].includes(AS.phase)?450:1300)}function startArena(){if(!arenaTimer)pollArena()}
+function renderArena(){if(!AS)return;const n=AS.players.length,ph=AS.phase;const left=Math.max(0,AS.cd_left-(performance.now()-AT)/1000);$('arenaSquare').classList.toggle('many',n>4);$('arenaSquare').classList.toggle('dense',n>6);$('arenaCount').textContent=n+'/'+AS.max;$('arenaBank').innerHTML=fmt(AS.pool)+' <small>RUBIN</small>';let title=ph==='idle'?'Лобби свободно':ph==='waiting'?'Ожидаем второго игрока':ph==='countdown'?'Старт через '+Math.ceil(left)+' сек.':ph==='rolling'?'Шарик катится по полю…':'Раунд завершён';if(ph==='done'&&AS.winner_idx>=0)title='Победитель: '+AS.players[AS.winner_idx].name;$('arenaStatus').textContent=title;$('arenaHint').textContent=ph==='idle'?(AS.free?'Вход бесплатный. Собери до 10 участников.':'Каждый выбирает свою ставку. Победитель забирает банк минус 10%.'):ph==='waiting'?'Нужен ещё один игрок — затем начнётся отсчёт 15 секунд.':AS.free?'У каждого равные шансы. Победитель получает 25 XP.':'Шанс пропорционален ставке. Победитель забирает '+fmt(AS.prize)+' RUBIN.';$('joinBtn').classList.toggle('hide',AS.you||!['idle','waiting','countdown'].includes(ph));$('addBetBtn').classList.toggle('hide',!(AS.you&&['waiting','countdown'].includes(ph)));$('joinBtn').disabled=!['idle','waiting','countdown'].includes(ph);$('leaveBtn').classList.toggle('hide',!(AS.you&&ph==='waiting'));$('arenaYourBet').textContent=AS.you?(AS.your_bet?fmt(AS.your_bet)+' RUBIN':'бесплатно'):'—';const meP=AS.players.find(p=>p.you);if(meP)arenaColor=meP.color;$('arenaYourColor').textContent=meP?meP.color:'—';document.querySelectorAll('#colorPicks .color-pick').forEach(c=>{const col=c.dataset.color;const used=AS.players.some(p=>p.color===col&&!p.you);c.disabled=!!meP||used;c.classList.toggle('selected',col===arenaColor)});const locked=!['idle','waiting','countdown'].includes(ph);const bi=$('arenaBetInput');if(bi){bi.disabled=locked}document.querySelectorAll('#betRow .chip').forEach(c=>{const v=Number(c.dataset.bet);c.disabled=locked;c.classList.toggle('on',!locked&&v===arenaBet)});const box=$('arenaPlayersBox');box.innerHTML='';AS.players.forEach((p,i)=>{const a=apAngle(i,n),rad=n===1?0:30,x=50+Math.cos(a*Math.PI/180)*rad,y=50+Math.sin(a*Math.PI/180)*rad;const d=document.createElement('div');d.className='arena-player'+(p.you?' you':'')+((ph==='done'&&AS.winner_idx===i)?' win':'');d.style.left=x+'%';d.style.top=y+'%';d.style.setProperty('--c',p.color);const av=document.createElement('div');av.className='ap-ava';const sp=document.createElement('span');if(p.avatar){const im=document.createElement('img');im.src=p.avatar;im.alt='';im.onerror=()=>{im.remove();sp.textContent=(p.name||'?').slice(0,1).toUpperCase()};sp.append(im)}else sp.textContent=(p.name||'?').slice(0,1).toUpperCase();av.append(sp);const b=document.createElement('b');b.textContent=p.name;const sm=document.createElement('small');sm.textContent=(AS.free?'бесплатно':fmt(p.bet)+' RUBIN')+' · '+p.pct+'%';d.append(av,b,sm);box.append(d)});arenaSectors();$('arenaCenter').textContent=ph==='countdown'?String(Math.ceil(left)):ph==='rolling'?'...':'ARENA';const list=$('players');list.innerHTML='';if(!n)list.innerHTML='<p class="muted">Пока никого нет.</p>';AS.players.forEach(p=>{const d=document.createElement('div');d.className='player';const a=document.createElement('div');a.className='avatar';a.style.background=p.color;if(p.avatar){const im=document.createElement('img');im.src=p.avatar;im.alt='';im.style.cssText='width:35px;height:35px;border-radius:50%;object-fit:cover';a.append(im)}else{a.textContent=(p.name||'?').slice(0,1).toUpperCase()}const t=document.createElement('div');t.innerHTML='<b>'+safe(p.name)+'</b><small>'+(AS.free?'бесплатно':fmt(p.bet)+' RUBIN')+' · '+safe(String(p.pct||0))+'% шанс</small>';d.append(a,t);list.append(d)});$('arenaHistory').textContent=AS.history?.length?AS.history.map(x=>x.name+' · '+x.reward).join('  •  '):'Пока нет завершённых раундов'}
+async function pollArena(){if(!INIT)return;const j=await api('arena');if(j.ok){AS=j.state;AT=performance.now();renderArena()}arenaTimer=setTimeout(pollArena,AS&&['countdown','rolling'].includes(AS.phase)?450:1300)}function startArena(){if(!arenaTimer)pollArena()}
 function setArenaBet(v,fill){v=Math.max(0,Math.floor(Number(v)||0));arenaBet=v;const inp=$('arenaBetInput');if(inp&&(fill||document.activeElement!==inp))inp.value=v;document.querySelectorAll('#betRow .chip').forEach(c=>c.classList.toggle('on',Number(c.dataset.bet)===v))}
-async function arenaJoin(){let bet=Math.max(1,Math.floor(Number(arenaBet)||0));const j=await api('arena_join',{room:ARENA_ROOM,color:arenaColor,bet,photo_url:arenaAvatar||TU.photo_url||''});if(!j.ok)return toast(j.err);AS=j.state;AT=performance.now();renderArena();setBalance(j.balance);haptic();toast('Ты в лобби!')}async function arenaLeave(){const j=await api('arena_leave',{room:ARENA_ROOM});if(!j.ok)return toast(j.err);AS=j.state;AT=performance.now();renderArena();setBalance(j.balance);toast('Ты покинул лобби')}
-async function arenaAdd(){const extra=Math.max(1,Math.floor(Number(arenaBet)||0));const j=await api('arena_add',{room:ARENA_ROOM,bet:extra});if(!j.ok)return toast(j.err);AS=j.state;AT=performance.now();renderArena();setBalance(j.balance);toast('Ставка увеличена')}
+async function arenaJoin(){let bet=Math.max(1,Math.floor(Number(arenaBet)||0));const j=await api('arena_join',{color:arenaColor,bet,photo_url:arenaAvatar||TU.photo_url||''});if(!j.ok)return toast(j.err);AS=j.state;AT=performance.now();renderArena();setBalance(j.balance);haptic();toast('Ты в лобби!')}async function arenaLeave(){const j=await api('arena_leave');if(!j.ok)return toast(j.err);AS=j.state;AT=performance.now();renderArena();setBalance(j.balance);toast('Ты покинул лобби')}
+async function arenaAdd(){const extra=Math.max(1,Math.floor(Number(arenaBet)||0));const j=await api('arena_add',{bet:extra});if(!j.ok)return toast(j.err);AS=j.state;AT=performance.now();renderArena();setBalance(j.balance);toast('Ставка увеличена')}
 async function loadArenaGifts(){if(!INIT)return;const box=$('arenaGifts');if(!box)return;const j=await api('nft_state');if(!j.ok){box.innerHTML='<p class="muted">Не удалось загрузить подарки.</p>';return}if(!j.items||!j.items.length){box.innerHTML='<p class="muted">Нет NFT — создай его в коллекции.</p>';return}box.innerHTML='';j.items.forEach(x=>{const d=document.createElement('div');d.className='gift-card';const im=document.createElement('img');im.src=x.url;im.alt=x.name;const lnk=document.createElement('a');lnk.href=x.url;lnk.target='_blank';lnk.rel='noopener';lnk.append(im);const b=document.createElement('b');b.textContent='#'+x.id;const bt=document.createElement('button');bt.className='btn mini '+(arenaAvatar===x.url?'green':'ghost');bt.textContent=arenaAvatar===x.url?'Выбран':'В арену';bt.onclick=()=>setArenaGift(x.url);d.append(lnk,b,bt);box.append(d)})}
-function setArenaGift(url){arenaAvatar=url||'';try{localStorage.setItem('rcoin_arena_avatar',arenaAvatar)}catch(e){}toast(arenaAvatar?'NFT будет аватаром в арене':'Аватар сброшен');loadArenaGifts()}
-function applyLook(){let t='dark',w='gradient';try{t=localStorage.getItem('rcoin_theme')||'dark';w=localStorage.getItem('rcoin_wall')||'gradient'}catch(e){}document.body.classList.remove('theme-blue','theme-purple','theme-green');if(t!=='dark')document.body.classList.add('theme-'+t);document.body.classList.toggle('wall-banner',w==='banner');document.body.classList.toggle('wall-plain',w==='plain');document.querySelectorAll('#themeRow .theme-chip').forEach(b=>b.classList.toggle('on',b.dataset.theme===t));document.querySelectorAll('#wallRow .chip').forEach(b=>b.classList.toggle('on',b.dataset.wall===w))}
-function setTheme(t){try{localStorage.setItem('rcoin_theme',t)}catch(e){}applyLook()}
-function setWall(w){try{localStorage.setItem('rcoin_wall',w)}catch(e){}applyLook()}
+function setArenaGift(url){arenaAvatar=url||'';try{localStorage.setItem('rubin_arena_avatar',arenaAvatar)}catch(e){}toast(arenaAvatar?'NFT будет аватаром в арене':'Аватар сброшен');loadArenaGifts()}
+function applyLook(){let t='dark',w='gradient';try{t=localStorage.getItem('rubin_theme')||'dark';w=localStorage.getItem('rubin_wall')||'gradient'}catch(e){}document.body.classList.remove('theme-blue','theme-purple','theme-green');if(t!=='dark')document.body.classList.add('theme-'+t);document.body.classList.toggle('wall-banner',w==='banner');document.body.classList.toggle('wall-plain',w==='plain');document.querySelectorAll('#themeRow .theme-chip').forEach(b=>b.classList.toggle('on',b.dataset.theme===t));document.querySelectorAll('#wallRow .chip').forEach(b=>b.classList.toggle('on',b.dataset.wall===w))}
+function setTheme(t){try{localStorage.setItem('rubin_theme',t)}catch(e){}applyLook()}
+function setWall(w){try{localStorage.setItem('rubin_wall',w)}catch(e){}applyLook()}
 /* IT career */
 async function loadCareer(){const j=await api('it_state');if(!j.ok)return;$('jobStage').textContent=j.stage;$('jobLevel').textContent=j.level;$('jobXp').textContent=fmt(j.xp)+' XP';$('jobCoins').textContent=fmt(j.coins);$('jobTasks').textContent=fmt(j.tasks);$('jobCooldown').textContent=j.cooldown>0?'Следующее задание через '+Math.ceil(j.cooldown)+' сек.':'Можно брать новое задание.';$('taskBtn').disabled=j.cooldown>0}
 async function doTask(){const j=await api('it_task');if(!j.ok)return toast(j.err||'Не удалось выполнить задание');toast(j.msg||'Задание завершено');setBalance(j.balance);loadCareer()}
@@ -6341,64 +6310,7 @@ async function loadSnowman(){const j=await api('snowman_state');if(!j.ok)return;
 async function snowCollect(){const j=await api('snowman_collect');if(!j.ok)return toast(j.err||'Не удалось собрать снежки');toast('+'+j.gained+' снежков!');loadSnowman();haptic()}
 async function snowBuild(){const j=await api('snowman_build');if(!j.ok)return toast(j.err||'Не удалось слепить снеговика');toast('Слеплено снеговиков: '+j.built+' ☃️');loadSnowman();haptic()}
 function setArenaColor(c){if(c==='#111111'&&!(ME&&ME.premium)){toast('Чёрный цвет доступен с Premium');return}arenaColor=c;document.querySelectorAll('#colorPicks .color-pick').forEach(x=>x.classList.toggle('selected',x.dataset.color===c));const el=$('arenaYourColor');if(el)el.textContent='выбран'}
-applyLook();try{arenaAvatar=localStorage.getItem('rcoin_arena_avatar')||''}catch(e){}applyCustomIcons();initBallTrails();premiumize(document.body);_ceObs.observe(document.body,{childList:true,subtree:true,characterData:true});loadMe();
-
-/* ---- майнинг ---- */
-let mineTimer=null,mineBase=0,mineRate=0,mineTs=0;
-function mineTick(){const add=mineRate*((Date.now()-mineTs)/1000)/86400;const el=$('minePending');if(el)el.textContent=fmt(Math.floor(mineBase+add))}
-async function loadMining(){const j=await api('mining_state');if(!j.ok)return toast(j.err||'Майнинг недоступен');
- mineBase=Number(j.pending)||0;mineRate=Number(j.rate)||0;mineTs=Date.now();
- if(mineTimer)clearInterval(mineTimer);mineTimer=setInterval(mineTick,1000);mineTick();
- $('mineRate').textContent=fmt(j.rate);const box=$('mineShop');box.innerHTML='';
- j.servers.forEach(s=>{const d=document.createElement('div');d.className='srv'+(s.owned?' owned':'');const t=document.createElement('div');const b=document.createElement('b');b.textContent=s.name;const sm=document.createElement('small');sm.textContent=(s.owned?'работает · осталось '+Math.ceil(s.left/86400)+' дн. · ':'')+fmt(s.per_day)+'/сутки';t.append(b,sm);d.append(t);
-  if(!s.owned){const w=document.createElement('div');w.className='srv-btns';const a=document.createElement('button');a.textContent=fmt(s.cost);a.onclick=()=>mineBuy(s.tier);const st=document.createElement('button');st.className='star';st.textContent='50 ⭐';st.onclick=()=>payStars('srv',50,s.tier);w.append(a,st);d.append(w)}
-  box.append(d)})}
-async function mineBuy(tier){const j=await api('mining_buy',{tier});if(!j.ok)return toast(j.err||'Не куплено');setBalance(j.balance);toast(j.msg);loadMining()}
-async function mineCollect(){const j=await api('mining_collect');if(!j.ok)return toast(j.err||'Пока пусто');setBalance(j.balance);toast(j.msg+(j.archived?' · '+fmt(j.archived)+' в Архив':''));loadMining()}
-async function payStars(kind,stars,tier){const j=await api('invoice',{kind,stars,tier});if(!j.ok)return toast(j.err||'Не удалось создать счёт');if(tg&&tg.openInvoice)tg.openInvoice(j.link,s=>{if(s==='paid'){toast('Оплачено ✅');setTimeout(()=>{loadMe();loadMining()},1200)}});else window.open(j.link,'_blank')}
-/* ---- апгрейдер ---- */
-let AR=null,upgSel=[],upgTarget='';
-function setUpgTarget(t){upgTarget=t;document.querySelectorAll('#upgTargetRow .chip').forEach(b=>b.classList.toggle('on',(b.dataset.t||'')===t))}
-function toggleUpgInv(force){const el=$('upgInv');const show=force===undefined?el.classList.contains('hide'):force;el.classList.toggle('hide',!show);$('upgAddBtn').textContent=show?'Скрыть инвентарь':'＋ Добавить подарок'}
-async function loadArchive(){const j=await api('archive_state');if(!j.ok)return toast(j.err||'Архив недоступен');AR=j;upgSel=upgSel.filter(id=>j.items.some(x=>x.id===id));
- $('archCount').textContent=j.archive+' NFT';const g=$('archGrid');g.innerHTML='';if(!j.gifts.length)g.innerHTML='<p class="muted">Архив пуст — улучшение выплатит коины.</p>';
- j.gifts.forEach(x=>{const d=document.createElement('div');d.className='nft';const b=document.createElement('b');b.textContent=x.name;const sm=document.createElement('small');sm.className='muted';sm.textContent=x.rarity;d.append(b,sm);if(x.price){const pr=document.createElement('div');pr.className='arch-price';pr.textContent='≈ '+fmt(x.price)+' RCOIN';d.append(pr)}g.append(d)});
- const box=$('upgPick');box.innerHTML='';if(!j.items.length)box.innerHTML='<p class="muted">Нет NFT — открой бокс в боте.</p>';
- j.items.forEach(x=>{const d=document.createElement('div');d.className='nft';d.dataset.id=x.id;const im=document.createElement('img');im.src=x.url;im.alt=x.name;im.loading='lazy';const b=document.createElement('b');b.textContent=x.name+' #'+x.id;const sm=document.createElement('small');sm.className='muted';sm.textContent=x.rarity+' · '+fmt(x.value);d.append(im,b,sm);d.onclick=()=>toggleSel(x.id);box.append(d)});
- renderSel()}
-function toggleSel(id){const i=upgSel.indexOf(id);if(i>=0)upgSel.splice(i,1);else{if(upgSel.length>=5)return toast('Максимум 5 NFT');upgSel.push(id)}renderSel()}
-function renderSel(){document.querySelectorAll('#upgPick .nft').forEach(d=>d.classList.toggle('on',upgSel.includes(Number(d.dataset.id))));
- const items=((AR&&AR.items)||[]).filter(x=>upgSel.includes(x.id));const table=(AR&&AR.chance)||{};let ch=0;
- if(items.length){const best=items.reduce((a,b)=>((table[b.rt]||30)>(table[a.rt]||30)?b:a),items[0]);ch=Math.min(88,(table[best.rt]||30)+5*(items.length-1))}
- const w=$('upgWheel');if(w)w.style.setProperty('--ch',ch);$('upgChance').textContent=ch+'%';$('upgBtn').disabled=!items.length;
- $('upgStake').textContent=items.length?('В круге: '+items.map(x=>'#'+x.id).join(' · ')):'Выбери до 5 NFT'}
-async function upgSpin(){if(!upgSel.length)return;const nd=$('upgNeedle');$('upgBtn').disabled=true;
- const j=await api('archive_spin',{ids:upgSel,target:upgTarget});
- if(!j.ok){$('upgBtn').disabled=false;return toast(j.err||'Не удалось')}
- /* стрелка останавливается по результату: зелёный сектор начинается сверху и идёт по часовой */
- const ch=j.chance;let stop;if(j.win)stop=Math.random()*ch*3.6*.8+ch*3.6*.1;else stop=ch*3.6+Math.random()*(360-ch*3.6)*.8+(360-ch*3.6)*.1;
- nd.style.transition='none';nd.style.transform='rotate(0deg)';void nd.offsetWidth;
- nd.style.transition='transform 4.2s cubic-bezier(.12,.72,.1,1)';nd.style.transform='rotate('+(1800+stop)+'deg)';
- await new Promise(r=>setTimeout(r,4300));$('upgBtn').disabled=false;
- if(j.win){$('upgStatus').textContent='Победа! '+j.name;$('upgStatus').style.color='#35d07f';confetti(90);lastWin=j.nft_id||0;$('wdBtn').classList.toggle('hide',!lastWin)}else{$('upgStatus').textContent='Провал — NFT ушли в архив';$('upgStatus').style.color='#ff5268';lastWin=0;$('wdBtn').classList.add('hide')}
- setBalance(j.balance);upgSel=[];loadArchive()}
-/* ---- конфетти и финал арены ---- */
-function confetti(n=80){const box=document.createElement('div');box.className='confetti';const cols=['#ffd23d','#35d07f','#3d9bff','#ff7ab8','#ffffff'];for(let i=0;i<n;i++){const s=document.createElement('i');s.style.left=(Math.random()*100)+'%';s.style.top='-20px';s.style.background=cols[i%cols.length];s.style.animationDuration=(1.6+Math.random()*1.6)+'s';s.style.animationDelay=(Math.random()*.4)+'s';box.append(s)}document.body.append(box);setTimeout(()=>box.remove(),3800)}
-function arenaFinish(x,y){const sq=$('arenaSquare');if(!sq)return;sq.style.transformOrigin=x+'% '+y+'%';sq.classList.add('finish');confetti(130)}
-function arenaFinishReset(){const sq=$('arenaSquare');if(!sq)return;sq.classList.remove('finish');sq.style.transformOrigin='50% 50%'}
-
-/* ---- режим приглашения в арену ---- */
-let ARENA_ROOM='',INVITE_URL='';
-function roomUi(){const i=$('arenaRoomInfo');if(i)i.textContent=ARENA_ROOM?('Приватная комната '+ARENA_ROOM+'. Отправь код или приглашение друзьям — играть могут только они.'):'Общая арена. Создай приватную комнату и отправь ссылку или код друзьям.';const c=$('copyInviteBtn');if(c)c.classList.toggle('hide',!ARENA_ROOM)}
-async function refreshArena(){const j=await api('arena',{room:ARENA_ROOM});if(j.ok){AS=j.state;AT=performance.now();renderArena()}else if(ARENA_ROOM){toast(j.err||'Комната закрыта');ARENA_ROOM='';AS=null;roomUi()}}
-async function createPrivArena(){const j=await api('parena_create');if(!j.ok)return toast(j.err||'Не удалось создать');ARENA_ROOM=j.code;INVITE_URL=j.invite;AS=null;roomUi();refreshArena();toast('Комната '+j.code+' создана')}
-function leaveRoomMode(){ARENA_ROOM='';AS=null;roomUi();refreshArena()}
-function joinRoomCode(){const c=($('roomCodeInput').value||'').trim().toUpperCase();if(!c)return toast('Введи код');ARENA_ROOM=c;AS=null;roomUi();refreshArena()}
-async function copyInvite(){const t=(INVITE_URL||'')+'\nКод комнаты: '+ARENA_ROOM;try{await navigator.clipboard.writeText(t);toast('Приглашение скопировано')}catch(e){toast('Код: '+ARENA_ROOM)}}
-(function(){const q=new URLSearchParams(location.search);let r=(q.get('room')||((tg&&tg.initDataUnsafe&&tg.initDataUnsafe.start_param)||'').replace(/^parena_/,'')||'').toUpperCase();
- if(/^[A-Z0-9]{4,8}$/.test(r)){ARENA_ROOM=r;setTimeout(()=>{roomUi();go('arena')},400)}else if(q.get('tab')==='arena'){setTimeout(()=>go('arena'),400)}})();
-async function withdrawNft(){if(!lastWin)return;if(!confirm('Вывести подарок в Telegram? Комиссия 50 000 RCOIN.'))return;const j=await api('withdraw',{id:lastWin});if(!j.ok)return toast(j.err||'Не удалось');toast(j.msg);$('wdBtn').classList.add('hide');lastWin=0;setBalance(j.balance)}
-let lastWin=0;
+applyLook();try{arenaAvatar=localStorage.getItem('rubin_arena_avatar')||''}catch(e){}applyCustomIcons();initBallTrails();premiumize(document.body);_ceObs.observe(document.body,{childList:true,subtree:true,characterData:true});loadMe();
 </script></body></html>"""
 
 
@@ -6407,7 +6319,7 @@ async def page(request: web.Request):
 
 
 async def health(request: web.Request):
-    return web.Response(text="RCOIN OK")
+    return web.Response(text="RUBIN OK")
 
 
 async def _prices(request: web.Request):
@@ -6445,13 +6357,10 @@ async def start_web():
     routes.update({"trade_state": api_trade_state, "trade_buy": api_trade_buy,
                    "trade_sell": api_trade_sell, "it_state": api_it_state,
                    "it_task": api_it_task, "nft_state": api_nft_state, "nft_mint": api_nft_mint, "nft_set": api_nft_set,
-                   "mining_state": api_mining_state, "mining_buy": api_mining_buy, "mining_collect": api_mining_collect,
-                   "archive_state": api_archive_state, "archive_spin": api_archive_spin, "nft_to_archive": api_nft_to_archive,
-                   "parena_create": a_parena_create, "withdraw": api_withdraw})
+                   "balance_history": api_balance_history})
     for name, fn in routes.items():
         app.router.add_post("/api/" + name, api(fn))
     app.router.add_get("/api/prices", _prices)
-    app.router.add_post("/api/invoice", invoice_handler)
     asyncio.create_task(_keepalive())
     runner = web.AppRunner(app)
     await runner.setup()
@@ -6496,6 +6405,8 @@ async def main():
     if not BOT_TOKEN:
         log.error("BOT_TOKEN не задан! Создай/перевыпусти токен в @BotFather и добавь переменную окружения BOT_TOKEN.")
         return
+    if os.getenv("RENDER") and not DATABASE_URL:
+        raise RuntimeError("На Render не задан DATABASE_URL. Запуск остановлен, чтобы случайно не создать пустую SQLite-базу вместо PostgreSQL.")
     init_db()
     ensure_owner_nft()
     ar_restore()
@@ -6520,10 +6431,6 @@ async def main():
                                    BotCommand(command="badges", description="Галочки профиля"),
                                    BotCommand(command="zp", description="Зарплата за активность в чате"),
                                    BotCommand(command="snowman", description="Снежный марафон и топ дня"),
-                                   BotCommand(command="mining", description="Майнинг: серверы и добыча"),
-                                   BotCommand(command="archive", description="Архив: сверх лимита баланса"),
-                                   BotCommand(command="room", description="Приватная комната с кодом"),
-                                   BotCommand(command="donate", description="Донат звёздами"),
                                    BotCommand(command="help", description="Помощь")])
         if WEBAPP_URL:
             from aiogram.types import MenuButtonWebApp
@@ -7337,7 +7244,7 @@ def _nft_top_pills(im, seed: int):
     w = im.width
     d = ImageDraw.Draw(im, "RGBA")
     f = _nft_font(True, 25)
-    _nft_pill(d, 34, 30, "RCOIN", f, icon=True)
+    _nft_pill(d, 34, 30, "RUBIN", f, icon=True)
     _nft_pill(d, w - 34, 30, f"#{seed}", f, right=True)
 
 
@@ -7350,7 +7257,7 @@ def _nft_bottom_labels(im, title: str, rarity: str, model: str, accent, big: boo
     d.text((38, h - 82), name, font=f1, fill=(255, 255, 255, 235))
     sub = f"{RARITY_NAME.get(str(rarity), str(rarity).title())} · {model or 'Стандартный'}"
     d.text((40, h - 40), sub, font=f2, fill=(255, 255, 255, 145))
-    d.text((w - 40 - d.textlength("RCOIN NFT", font=f2), h - 40), "RCOIN NFT", font=f2,
+    d.text((w - 40 - d.textlength("RUBIN NFT", font=f2), h - 40), "RUBIN NFT", font=f2,
            fill=accent + (185,))
 
 
@@ -7490,12 +7397,12 @@ def balance_text(uid: int) -> str:
              "FROM bet_history WHERE user_id=?", (uid,), one=True)["v"] or 0
     games = u["total_games"] or q("SELECT COUNT(*) n FROM bet_history WHERE user_id=?", (uid,), one=True)["n"] or 0
     prem = premium_left(uid)
-    text = (f"{E('balance')} <b>Баланс: {fmt(u['balance_coin'])} RCOIN</b>\n"
+    text = (f"{E('balance')} <b>Баланс: {fmt(u['balance_coin'])} RUBIN</b>\n"
             f"<code>·····················</code>\n\n"
             f"<blockquote>{E('games')} Сыграно игр: <b>{fmt(games)}</b>\n"
             f"{E('profile')} Ранг: {rank_line(uid)}\n"
             f"{E('win')} Выиграно дуэлей: <b>{fmt(u['total_wins'])}</b>\n"
-            f"{E('lose')} Проиграно RCOIN: <b>{fmt(int(lost))}</b></blockquote>")
+            f"{E('lose')} Проиграно RUBIN: <b>{fmt(int(lost))}</b></blockquote>")
     if prem:
         text += f"\n💠 Premium: <b>{dur(prem)}</b> · шанс ×1.5 · бонус ×2"
     return text
@@ -7572,7 +7479,7 @@ async def cb_bonus(cb: CallbackQuery):
     amount = BONUS_AMOUNT * bonus_mult(uid)
     add_coin(uid, amount)
     await safe_edit(cb, balance_text(uid), balance_kb(uid))
-    await ans(cb, f"+{fmt(amount)} RCOIN", True)
+    await ans(cb, f"+{fmt(amount)} RUBIN", True)
 
 
 @dp.callback_query(F.data == "bal:daily")
@@ -7633,11 +7540,11 @@ def salary_view(uid: int):
     amount, msgs = salary_amount(uid)
     text = (f"💼 <b>ЗАРПЛАТА ЗА АКТИВНОСТЬ</b>\n\n"
             f"💬 Сообщений в чате сегодня: <b>{fmt(msgs)}</b>\n"
-            f"💰 За каждое сообщение: <b>+{fmt(SALARY_PER_MSG)} RCOIN</b>\n"
-            f"🔥 Накоплено: <b>{fmt(amount)}</b> RCOIN\n\n"
+            f"💰 За каждое сообщение: <b>+{fmt(SALARY_PER_MSG)} RUBIN</b>\n"
+            f"🔥 Накоплено: <b>{fmt(amount)}</b> RUBIN\n\n"
             + ("✅ Всё выплачено. Пиши ещё — начисления продолжаются!"
                if amount <= 0 else "🎁 Доступно к получению — нажми «Забрать»!"))
-    rows = [[btn(f"Забрать {fmt(amount)} RCOIN", "zp:get")] if amount > 0 else [btn("Нет начислений", "noop")]]
+    rows = [[btn(f"Забрать {fmt(amount)} RUBIN", "zp:get")] if amount > 0 else [btn("Нет начислений", "noop")]]
     return text, kb(*rows)
 
 
@@ -7661,7 +7568,7 @@ async def cb_salary(cb: CallbackQuery):
     quest_inc(uid, "salary")
     t, k = salary_view(uid)
     await safe_edit(cb, t, k)
-    await ans(cb, f"+{fmt(amount)} RCOIN!", True)
+    await ans(cb, f"+{fmt(amount)} RUBIN!", True)
 
 
 # =====================================================================
@@ -7710,14 +7617,14 @@ def trade_view(uid: int):
     up = p >= prev
     sign = "+" if up else ""
     prem = is_premium(uid)
-    text = (f"📈 <b>ТРЕЙДИНГ RCOIN</b>\n\n"
-            f"{'📈' if up else '📉'} Курс: <b>{p:.2f}</b> RCOIN <i>({sign}{(p - prev) / prev * 100:.2f}%)</i>\n"
+    text = (f"📈 <b>ТРЕЙДИНГ RUBIN</b>\n\n"
+            f"{'📈' if up else '📉'} Курс: <b>{p:.2f}</b> RUBIN <i>({sign}{(p - prev) / prev * 100:.2f}%)</i>\n"
             f"<code>{chart()}</code>\n\n"
-            f"💼 В портфеле: <b>{h['coins']:.2f}</b> v-RCOIN\n"
-            f"💰 Стоимость: <b>{fmt(value)}</b> RCOIN\n"
-            f"📥 Вложено: {fmt(int(h['invested']))} RCOIN\n"
-            f"{'🟢' if pl >= 0 else '🔴'} P/L: <b>{sign}{fmt(pl)}</b> RCOIN\n\n"
-            f"💵 Свободно: <b>{fmt(get_user(uid)['balance_coin'])}</b> RCOIN"
+            f"💼 В портфеле: <b>{h['coins']:.2f}</b> v-RUBIN\n"
+            f"💰 Стоимость: <b>{fmt(value)}</b> RUBIN\n"
+            f"📥 Вложено: {fmt(int(h['invested']))} RUBIN\n"
+            f"{'🟢' if pl >= 0 else '🔴'} P/L: <b>{sign}{fmt(pl)}</b> RUBIN\n\n"
+            f"💵 Свободно: <b>{fmt(get_user(uid)['balance_coin'])}</b> RUBIN"
             + ("\n💠 Premium: прибыль ×1.5 при продаже" if prem else ""))
     rows = [[btn(f"🟢 КУПИТЬ — {p:.2f}", "trade:buy")],
             [btn(f"🔴 ПРОДАТЬ — {p:.2f}", "trade:sell")],
@@ -7729,10 +7636,10 @@ def trade_view(uid: int):
 
 def buy(uid: int, amount: int) -> str:
     if amount < 1_000:
-        return "❌ Минимум 1 000 RCOIN"
+        return "❌ Минимум 1 000 RUBIN"
     p = market_price()
     if not spend(uid, amount):
-        return "❌ Недостаточно RCOIN"
+        return "❌ Недостаточно RUBIN"
     coins = amount / p
     h = holding(uid)
     new_coins = h["coins"] + coins
@@ -7743,13 +7650,13 @@ def buy(uid: int, amount: int) -> str:
     x("INSERT INTO trade_logs(user_id,side,amount,price,coins,ts) VALUES(?,?,?,?,?,?)",
       (uid, "buy", amount, p, int(coins), now()))
     quest_inc(uid, "trade")
-    return f"🟢 Куплено {coins:.2f} v-RCOIN по {p:.2f}"
+    return f"🟢 Куплено {coins:.2f} v-RUBIN по {p:.2f}"
 
 
 def sell(uid: int, coins: float) -> str:
     h = holding(uid)
     if h["coins"] <= 0:
-        return "❌ У тебя нет v-RCOIN"
+        return "❌ У тебя нет v-RUBIN"
     coins = min(float(coins), h["coins"])
     if coins <= 0:
         return "❌ Введи количество"
@@ -7767,7 +7674,7 @@ def sell(uid: int, coins: float) -> str:
       (left, max(0, int(h["invested"]) - int(h["avg_price"] * coins)), uid))
     x("INSERT INTO trade_logs(user_id,side,amount,price,coins,ts) VALUES(?,?,?,?,?,?)",
       (uid, "sell", coins, p, net, now()))
-    return f"🔴 Продано {coins:.2f} v-RCOIN → +{fmt(net)} RCOIN (комиссия {fmt(fee)})"
+    return f"🔴 Продано {coins:.2f} v-RUBIN → +{fmt(net)} RUBIN (комиссия {fmt(fee)})"
 
 
 @dp.message(P("трейдинг", "биржа", "курс", "trade", "трейд"))
@@ -7782,24 +7689,24 @@ async def cb_trade(cb: CallbackQuery, state: FSMContext):
     act = cb.data.split(":")
     p = market_price()
     if act[1] == "buy":
-        return await ask(cb, state, "trade_buy", f"🟢 Сколько RCOIN вложить? Курс {p:.2f}.\nНапример: <code>100к</code>, <code>1кк</code> или <code>все</code>")
+        return await ask(cb, state, "trade_buy", f"🟢 Сколько RUBIN вложить? Курс {p:.2f}.\nНапример: <code>100к</code>, <code>1кк</code> или <code>все</code>")
     if act[1] == "sell":
         h = holding(uid)
         if h["coins"] <= 0:
-            return await ans(cb, "У тебя нет v-RCOIN", True)
-        return await ask(cb, state, "trade_sell", f"🔴 Сколько v-RCOIN продать? В наличии {h['coins']:.2f}.\nНапример: <code>5</code> или <code>все</code>")
+            return await ans(cb, "У тебя нет v-RUBIN", True)
+        return await ask(cb, state, "trade_sell", f"🔴 Сколько v-RUBIN продать? В наличии {h['coins']:.2f}.\nНапример: <code>5</code> или <code>все</code>")
     if act[1] == "qb":
         await safe_edit(cb, trade_view(uid)[0], trade_view(uid)[1])
         return await ans(cb, buy(uid, int(act[2])), True)
     if act[1] == "qa":
         h = holding(uid)
-        msg = sell(uid, h["coins"]) if h["coins"] > 0 else "❌ У тебя нет v-RCOIN"
+        msg = sell(uid, h["coins"]) if h["coins"] > 0 else "❌ У тебя нет v-RUBIN"
         await safe_edit(cb, trade_view(uid)[0], trade_view(uid)[1])
         return await ans(cb, msg, True)
     if act[1] == "chart":
         rows = [[btn("🌐 Live-график в Web App", web=WEBAPP_URL + "?tab=trade")]] if WEBAPP_URL else []
         rows.append([btn("Назад", "trade:menu", "door")])
-        return await (safe_edit(cb, f"📊 <b>КУРС RCOIN</b>\n\n<code>{chart(60)}</code>\n\nСейчас: <b>{p:.2f}</b> RCOIN", kb(*rows)) or ans(cb))
+        return await (safe_edit(cb, f"📊 <b>КУРС RUBIN</b>\n\n<code>{chart(60)}</code>\n\nСейчас: <b>{p:.2f}</b> RUBIN", kb(*rows)) or ans(cb))
     if act[1] == "port":
         h = holding(uid)
         logs = q("SELECT side,amount,price,ts FROM trade_logs WHERE user_id=? ORDER BY id DESC LIMIT 8", (uid,))
@@ -7807,8 +7714,8 @@ async def cb_trade(cb: CallbackQuery, state: FSMContext):
             f"{'🟢' if r['side'] == 'buy' else '🔴'} {'купил' if r['side'] == 'buy' else 'продал'} "
             f"{r['amount']:.2f} по {r['price']:.2f} · {datetime.fromtimestamp(r['ts'], MSK).strftime('%d.%m %H:%M')}"
             for r in logs) or "сделок ещё не было"
-        text = (f"💼 <b>ПОРТФЕЛЬ</b>\n\nv-RCOIN: <b>{h['coins']:.2f}</b>\n"
-                f"Стоимость: <b>{fmt(int(h['coins'] * p))}</b> RCOIN\nВложено: {fmt(int(h['invested']))}\n\n"
+        text = (f"💼 <b>ПОРТФЕЛЬ</b>\n\nv-RUBIN: <b>{h['coins']:.2f}</b>\n"
+                f"Стоимость: <b>{fmt(int(h['coins'] * p))}</b> RUBIN\nВложено: {fmt(int(h['invested']))}\n\n"
                 f"<b>История сделок:</b>\n{hist}")
         await safe_edit(cb, text, kb([btn("Назад", "trade:menu", "door")]))
         return await ans(cb)
@@ -7890,7 +7797,7 @@ def it_view(uid: int):
     text = (f"💻 <b>РАБОТА · IT-СФЕРА</b>\n\n"
             f"👔 Должность: <b>{it_stage(r['level'])}</b> (ур. {r['level']})\n"
             f"⭐ Опыт: <b>{fmt(r['xp'])}</b> XP\n"
-            f"💰 Заработано: <b>{fmt(r['coins'])}</b> RCOIN\n"
+            f"💰 Заработано: <b>{fmt(r['coins'])}</b> RUBIN\n"
             f"✅ Заданий выполнено: <b>{fmt(r['tasks_done'])}</b>\n\n"
             + (f"⏳ Следующее задание через {dur(left)}" if left > 0 else "🎯 Можно брать задание!"))
     rows = [[btn(f"⏳ Перерыв {dur(left)}" if left > 0 else "🚀 Взять задание", "noop" if left > 0 else "it:task")],
@@ -7922,7 +7829,7 @@ async def cb_it_task(cb: CallbackQuery):
         x("UPDATE it_progress SET coins=coins+?, xp=xp+?, tasks_done=tasks_done+1, level=level+1 WHERE user_id=?",
           (amount, xp, uid))
         quest_inc(uid, "it")
-        body = f"🟢 <b>Успех!</b>\n+{fmt(amount)} RCOIN · +{xp} XP"
+        body = f"🟢 <b>Успех!</b>\n+{fmt(amount)} RUBIN · +{xp} XP"
     else:
         x("UPDATE it_progress SET tasks_done=tasks_done+1 WHERE user_id=?", (uid,))
         body = "🔴 <b>Не вышло.</b> Код вернули на доработку, попробуй ещё."
@@ -7942,7 +7849,7 @@ async def cb_it_event(cb: CallbackQuery):
     amount = int(random.randint(60_000, 200_000) * (1 + 0.2 * r["level"]) * mult)
     add_coin(uid, amount)
     x("UPDATE it_progress SET coins=coins+?, xp=xp+40 WHERE user_id=?", (amount, uid))
-    await safe_edit(cb, f"{title}\n<i>{desc}</i>\n\n🎉 Бонус: <b>+{fmt(amount)}</b> RCOIN · +40 XP",
+    await safe_edit(cb, f"{title}\n<i>{desc}</i>\n\n🎉 Бонус: <b>+{fmt(amount)}</b> RUBIN · +40 XP",
                          kb([btn("К работам", "it:menu", "door")]))
     await ans(cb, f"+{fmt(amount)}", True)
 
@@ -7962,7 +7869,7 @@ async def cb_it_cv(cb: CallbackQuery):
     r = it_row(uid)
     await safe_edit(cb, (f"📜 <b>РЕЗЮМЕ</b>\n\n👤 {uname(get_user(uid), False)}\n"
                               f"👔 {it_stage(r['level'])} · ур. {r['level']}\n⭐ XP: {fmt(r['xp'])}\n"
-                              f"✅ Заданий: {fmt(r['tasks_done'])}\n💰 Заработано: {fmt(r['coins'])} RCOIN\n"
+                              f"✅ Заданий: {fmt(r['tasks_done'])}\n💰 Заработано: {fmt(r['coins'])} RUBIN\n"
                               f"💠 Premium: {'активен' if is_premium(uid) else 'нет'}"),
                         kb([btn("Назад", "it:menu", "door")]))
     await ans(cb)
@@ -8004,7 +7911,7 @@ def badges_view(uid: int):
     for b in BADGE_ORDER:
         if b not in have and BADGES[b]["buyable"]:
             price = BADGES[b]["price_coin"]
-            cost = (f"{price // 1_000_000_000}ккк RCOIN" if price >= 10 ** 9 else f"{fmt(price)} RCOIN")
+            cost = (f"{price // 1_000_000_000}ккк RUBIN" if price >= 10 ** 9 else f"{fmt(price)} RUBIN")
             if BADGES[b]["price_stars"]:
                 cost += f" / {BADGES[b]['price_stars']}⭐"
             rows.append([btn(f"Купить {BADGES[b]['title']} — {cost}", f"badges:buy:{b}", icon=b)])
@@ -8081,7 +7988,7 @@ async def cb_badges_action(cb: CallbackQuery):
         price = BADGES[b]["price_coin"]
         if price:
             if not spend(uid, price):
-                return await ans(cb, f"Нужно {fmt(price)} RCOIN", True)
+                return await ans(cb, f"Нужно {fmt(price)} RUBIN", True)
             give_badge(uid, b)
             rank = get_user(uid)["rank_title"] or "Новичок"
             await ans(cb, f"Куплено: {BADGES[b]['title']}! Ранг: {rank}", True)
@@ -8201,29 +8108,28 @@ def svg_nft(seed: int, title: str) -> str:
             f'<text x="28" y="322" fill="rgba(255,255,255,.95)" font-family="Segoe UI,Arial" font-size="30" '
             f'font-weight="800">{esc(title)[:26]}</text>'
             f'<text x="28" y="352" fill="rgba(255,255,255,.55)" font-family="Segoe UI,Arial" font-size="16">'
-            f'RCOIN NFT #{seed}</text></svg>')
+            f'RUBIN NFT #{seed}</text></svg>')
 
 
 def mint_nft(uid: int) -> tuple:
     if not spend(uid, MINT_COST):
-        return False, f"❌ Отчеканить NFT стоит {fmt(MINT_COST)} RCOIN"
+        return False, f"❌ Отчеканить NFT стоит {fmt(MINT_COST)} RUBIN"
     rar = random.choices(RARITIES, weights=[50, 27, 14, 7, 2])[0]
     name = random.choice([n for n, _ in NFT_POOL[rar]])[0]
     name = " ".join([n for n, _ in NFT_POOL[rar] if True][:0]) or name
     pick = random.choice(NFT_POOL[rar])
     name = pick[0]
     nid = make_nft(uid, name, rar)
-    path = NFT_DIR / f"nft_{nid}.svg"
+    path = NFT_DIR / f"nft_{nid}.png"
     try:
         NFT_DIR.mkdir(parents=True, exist_ok=True)
-        svg = svg_nft(nid, name)
-        path.write_text(svg, encoding="utf-8")
         row = q("SELECT photo,model,background,rarity,level FROM nft_items WHERE id=?", (nid,), one=True) or {}
-        # Store both SVG and PNG in the DB: artwork survives Render Free restarts.
-        kv_set(f"nftsvg:{nid}", svg)
+        # PNG is the canonical collectible artwork; DB copy survives ephemeral Render filesystems.
+        kv_set(f"nftsvg:{nid}", "")
         raw_png = png_nft(nid, name, row.get("photo", ""), row.get("model", ""),
                           row.get("background", ""), row.get("rarity", rar), int(row.get("level", 1)))
         kv_set(f"nftpng:{nid}", base64.b64encode(raw_png).decode("ascii"))
+        path.write_bytes(raw_png)
         kv_set(f"nftimg:{nid}", path.name)
         x("UPDATE nft_items SET photo=? WHERE id=?", (path.name, nid))
     except Exception as e:
@@ -8236,7 +8142,7 @@ def mint_nft(uid: int) -> tuple:
 async def cb_ev_mint(cb: CallbackQuery):
     ok, msg = mint_nft(cb.from_user.id)
     await safe_edit(cb, msg, kb([btn("Отчеканить ещё", "ev:mint"), btn("Баланс", "bal:main", "door")]))
-    await ans(cb, "Готово" if ok else "Мало RCOIN", True)
+    await ans(cb, "Готово" if ok else "Мало RUBIN", True)
 
 
 # =====================================================================
@@ -8307,11 +8213,25 @@ def api_it_task(u, body):
         add_coin(uid, amount)
         x("UPDATE it_progress SET coins=coins+?, xp=xp+?, tasks_done=tasks_done+1, level=level+1 WHERE user_id=?", (amount, xp, uid))
         quest_inc(uid, "it")
-        msg = f"✅ {title}: +{fmt(amount)} RCOIN · +{xp} XP"
+        msg = f"✅ {title}: +{fmt(amount)} RUBIN · +{xp} XP"
     else:
         x("UPDATE it_progress SET tasks_done=tasks_done+1 WHERE user_id=?", (uid,))
         msg = f"↻ {title}: задача отправлена на доработку. Попробуй позже."
     return {"ok": True, "msg": msg}
+
+
+def api_balance_history(u, body):
+    uid = int(u["user_id"])
+    try:
+        limit = max(1, min(100, int(body.get("limit", 50))))
+        before = int(body.get("before", 0) or 0)
+    except (TypeError, ValueError):
+        limit, before = 50, 0
+    if before > 0:
+        rows = q("SELECT id,delta,balance_after,reason,created_at FROM balance_ledger WHERE user_id=? AND id<? ORDER BY id DESC LIMIT ?", (uid,before,limit))
+    else:
+        rows = q("SELECT id,delta,balance_after,reason,created_at FROM balance_ledger WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid,limit))
+    return {"ok": True, "items": rows, "next": rows[-1]["id"] if rows else 0}
 
 
 def api_nft_state(u, body):
@@ -8515,1556 +8435,6 @@ async def watchdog():
         except Exception as e:
             log.debug("watchdog menu: %s", e)
         await asyncio.sleep(3600)
-
-
-# =====================================================================
-#        ПРЕДНОВОГОДНЕЕ ОБНОВЛЕНИЕ RUBIN BOT
-#  лимиты 5ккк + АРХИВ · майнинг · NFT-архив и апгрейдер · комнаты ·
-#  донат Stars · Premium · исправления порядка обработчиков и NFT
-# =====================================================================
-MAX_BALANCE = int(os.getenv("MAX_BALANCE", "5000000000"))   # потолок баланса, остальное — в Архив
-MAX_BET = int(os.getenv("MAX_BET", "1000000000"))           # максимальная ставка
-MAX_TRANSFER = int(os.getenv("MAX_TRANSFER", "1000000000")) # максимальный перевод
-DONATE_RATE = 10_000_000       # 1 ⭐ = 10 000 000 RCOIN  (10⭐ = 100кк, 100⭐ = 1ккк)
-DONATE_MIN_STARS = 10
-PREMIUM_STARS = 100
-ARCHIVE_TG = "@rubinarxiv"
-
-USER_COLS.update({"archive_coin": "INTEGER DEFAULT 0", "mine_pending": "INTEGER DEFAULT 0",
-                  "mine_last": "INTEGER DEFAULT 0", "rank_manual": "INTEGER DEFAULT 0"})
-
-
-# ---------------------------- таблицы и первичное наполнение ----------------------------
-_init_db_orig = init_db
-
-
-def init_db():
-    _init_db_orig()
-    for sql in (
-        "CREATE TABLE IF NOT EXISTS mining_servers(user_id INTEGER, tier INTEGER, bought_at INTEGER DEFAULT 0, expires_at INTEGER DEFAULT 0, PRIMARY KEY(user_id,tier))",
-        "CREATE TABLE IF NOT EXISTS nft_archive(id INTEGER PRIMARY KEY AUTOINCREMENT, rarity TEXT, name TEXT, photo TEXT, model TEXT, background TEXT, price INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0)",
-        "CREATE TABLE IF NOT EXISTS upg_log(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, nft_id INTEGER, rarity TEXT, result TEXT, chance INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0)",
-        "CREATE TABLE IF NOT EXISTS rooms(code TEXT PRIMARY KEY, owner_id INTEGER, bet INTEGER DEFAULT 0, players TEXT DEFAULT '[]', status TEXT DEFAULT 'wait', created_at INTEGER DEFAULT 0)",
-    ):
-        x(sql)
-    ensure_cols("nft_archive", {"price": "INTEGER DEFAULT 0"})
-    try:
-        archive_seed()
-    except Exception:
-        log.exception("archive_seed")
-
-
-# ---------------------------- лимит баланса ----------------------------
-def add_coin(uid: int, n: int) -> int:
-    """Начисление с потолком MAX_BALANCE; излишек уходит в Архив. Возвращает сумму излишка."""
-    n = int(n)
-    if n <= 0:
-        if n < 0:
-            x("UPDATE users SET balance_coin=balance_coin+? WHERE user_id=?", (n, uid))
-        return 0
-    r = q("SELECT balance_coin FROM users WHERE user_id=?", (uid,), one=True)
-    cur = int(r["balance_coin"] or 0) if r else 0
-    add = min(n, max(0, MAX_BALANCE - cur))
-    over = n - add
-    if add:
-        x("UPDATE users SET balance_coin=balance_coin+? WHERE user_id=?", (add, uid))
-    if over:
-        x("UPDATE users SET archive_coin=COALESCE(archive_coin,0)+? WHERE user_id=?", (over, uid))
-    return over
-
-
-def cap_sweep():
-    """Страховка для мест, где баланс меняется прямым SQL (бонус, банк, зарплата, авто-чеки)."""
-    x("UPDATE users SET archive_coin=COALESCE(archive_coin,0)+(balance_coin-?), balance_coin=? WHERE balance_coin>?",
-      (MAX_BALANCE, MAX_BALANCE, MAX_BALANCE))
-
-
-async def cap_sweeper():
-    while True:
-        try:
-            cap_sweep()
-        except Exception:
-            log.exception("cap_sweep")
-        await asyncio.sleep(5)
-
-
-_take_bet_orig = take_bet
-
-
-async def take_bet(m: Message, u: Dict[str, Any], raw: str, count: int = 1) -> int:
-    """Ставка не выше MAX_BET; «все» = min(баланс, MAX_BET)."""
-    u2 = dict(u)
-    u2["balance_coin"] = min(int(u["balance_coin"]), MAX_BET)
-    bet = parse_amount(raw, u2["balance_coin"])
-    if bet * max(1, count) > MAX_BET:
-        await m.reply(f"{E('lock')} Максимальная ставка — <b>{fmt(MAX_BET)}</b> RCOIN.")
-        return 0
-    return await _take_bet_orig(m, u2, raw, count)
-
-
-# ---------------------------- АРХИВ БАЛАНСА ----------------------------
-def archive_view(uid: int) -> str:
-    u = get_user(uid)
-    arch = int(u.get("archive_coin") or 0)
-    bal = int(u.get("balance_coin") or 0)
-    room = max(0, MAX_BALANCE - bal)
-    return box(f"{E('treasury')} <b>АРХИВ</b>",
-               f"💰 Баланс: <b>{fmt(bal)}</b> / лимит {fmt(MAX_BALANCE)}",
-               f"🏛 В Архиве: <b>{fmt(arch)}</b>",
-               f"📥 Доступно к снятию: {fmt(min(arch, room))}",
-               "Всё, что приходит сверх лимита, автоматически падает в Архив и не пропадает.",
-               "Снять: кнопками ниже или <code>архив снять 1кк</code>")
-
-
-def archive_kb(uid: int) -> InlineKeyboardMarkup:
-    return kb([btn("Снять 100кк", "arch:w:100000000", "treasury")],
-              [btn("Снять всё", "arch:w:0", "balance")],
-              [btn("Назад", "menu:main", "door")])
-
-
-def archive_withdraw(uid: int, amount: int = 0) -> tuple:
-    u = get_user(uid)
-    arch = int(u.get("archive_coin") or 0)
-    room = max(0, MAX_BALANCE - int(u.get("balance_coin") or 0))
-    if arch <= 0 or room <= 0:
-        return 0, arch
-    take = min(arch, room if amount <= 0 else min(amount, room))
-    if take <= 0:
-        return 0, arch
-    if x("UPDATE users SET archive_coin=archive_coin-?, balance_coin=balance_coin+? "
-         "WHERE user_id=? AND archive_coin>=?", (take, take, uid, take))[0] != 1:
-        return 0, arch
-    return take, arch - take
-
-
-@dp.message(P("архив", "archive"))
-async def cmd_archive(message: Message):
-    uid = message.from_user.id
-    u = get_user(uid)
-    p = message.text.split()
-    if len(p) >= 2 and p[1].lower() in ("снять", "вывести", "withdraw"):
-        arch = int(u.get("archive_coin") or 0)
-        want = parse_amount(p[2], arch) if len(p) >= 3 else 0
-        got, left = archive_withdraw(uid, want)
-        if got <= 0:
-            return await message.reply(f"{E('lock')} Нечего снимать: архив пуст или баланс уже {fmt(MAX_BALANCE)}.")
-        return await message.reply(box(f"{E('treasury')} <b>Архив</b>", f"✅ Снято на баланс: <b>{fmt(got)}</b> RCOIN",
-                                       f"🏛 Осталось в архиве: {fmt(left)}"))
-    await message.reply(archive_view(uid), reply_markup=archive_kb(uid))
-
-
-@dp.callback_query(F.data.startswith("arch:w:"))
-async def cb_archive_withdraw(cb: CallbackQuery):
-    uid = cb.from_user.id
-    got, left = archive_withdraw(uid, int(cb.data.split(":")[2]))
-    if got <= 0:
-        return await ans(cb, "Снимать нечего или баланс уже на лимите", True)
-    await safe_edit(cb, archive_view(uid), archive_kb(uid))
-    await ans(cb, f"+{fmt(got)} RCOIN из Архива", True)
-
-
-# ---------------------------- МАЙНИНГ ----------------------------
-MINING_TERM = 30 * 86400
-MINING_SERVERS = [
-    (0, "Старт", 150_000_000, 3_000_000),
-    (1, "Про", 500_000_000, 12_000_000),
-    (2, "Бизнес", 1_000_000_000, 30_000_000),
-    (3, "Дата-центр", 2_500_000_000, 90_000_000),
-    (4, "Квант", 5_000_000_000, 200_000_000),
-]
-SERVER_BY_TIER = {v[0]: v for v in MINING_SERVERS}
-SERVER_STARS = 50
-
-
-def grant_server(uid: int, tier: int) -> bool:
-    if int(tier) not in SERVER_BY_TIER:
-        return False
-    mining_sync(uid)
-    x("INSERT INTO mining_servers(user_id,tier,bought_at,expires_at) VALUES(?,?,?,?) "
-      "ON CONFLICT(user_id,tier) DO UPDATE SET expires_at=excluded.expires_at, bought_at=excluded.bought_at",
-      (uid, int(tier), now(), now() + MINING_TERM))
-    return True
-
-
-def mining_servers(uid: int) -> List[dict]:
-    return q("SELECT * FROM mining_servers WHERE user_id=? AND expires_at>?", (uid, now()))
-
-
-def mining_rate(uid: int) -> int:
-    active = {r["tier"] for r in mining_servers(uid)}
-    return sum(v[3] for v in MINING_SERVERS if v[0] in active)
-
-
-def mining_sync(uid: int) -> int:
-    u = get_user(uid)
-    last = int(u.get("mine_last") or 0)
-    if not last:
-        update_user(uid, mine_last=now())
-        return int(u.get("mine_pending") or 0)
-    rate = mining_rate(uid)
-    dt = max(0, now() - last)
-    pending = int(u.get("mine_pending") or 0)
-    if rate and dt:
-        pending = min(MAX_BALANCE * 2, pending + rate * dt // 86400)
-    update_user(uid, mine_pending=pending, mine_last=now())
-    return pending
-
-
-def mining_view(uid: int):
-    pending = mining_sync(uid)
-    rate = mining_rate(uid)
-    owned = {r["tier"]: r for r in mining_servers(uid)}
-    lines = [f"{E('miner')} <b>МАЙНИНГ</b>", ""]
-    for tier, name, cost, per_day in MINING_SERVERS:
-        if tier in owned:
-            lines.append(f"🟢 <b>{name}</b> — {fmt(per_day)}/сутки, осталось {dur(owned[tier]['expires_at'] - now())}")
-        else:
-            lines.append(f"⚪ <b>{name}</b> — {fmt(cost)} RCOIN · {fmt(per_day)}/сутки · 30 дней")
-    rows = []
-    for tier, name, cost, _ in MINING_SERVERS:
-        if tier not in owned:
-            rows.append([btn(f"{name} · {fmt(cost)}", f"mng:b:{tier}", "miner"),
-                         btn(f"{SERVER_STARS} ⭐", f"mng:s:{tier}", "star")])
-    rows.append([btn(f"Снять {fmt(pending)}", "mng:c", "balance")])
-    rows.append([btn("Назад", "menu:main", "door")])
-    lines += ["", f"⛏ Добыча: <b>{fmt(rate)}</b>/сутки", f"📦 Накоплено: <b>{fmt(pending)}</b> RCOIN"]
-    return "\n".join(lines), kb(*rows)
-
-
-@dp.message(P("майнинг", "mining"))
-async def cmd_mining(message: Message):
-    get_user(message.from_user.id)
-    text, markup = mining_view(message.from_user.id)
-    await message.reply(text, reply_markup=markup)
-
-
-@dp.callback_query(F.data.startswith("mng:"))
-async def cb_mining(cb: CallbackQuery):
-    uid = cb.from_user.id
-    parts = cb.data.split(":")
-    if parts[1] in ("b", "s"):
-        tier = int(parts[2])
-        sv = SERVER_BY_TIER.get(tier)
-        if not sv:
-            return await ans(cb, "Нет такого сервера", True)
-        if q("SELECT 1 FROM mining_servers WHERE user_id=? AND tier=? AND expires_at>?", (uid, tier, now()), one=True):
-            return await ans(cb, "Уже куплен", True)
-        if parts[1] == "s":
-            await stars_invoice(uid, SERVER_STARS, f"Сервер «{sv[1]}»", f"Сервер на 30 дней за {SERVER_STARS} ⭐", f"server:{tier}")
-            return await ans(cb, f"Счёт на {SERVER_STARS} ⭐ выставлен")
-        if not spend(uid, sv[2]):
-            return await ans(cb, f"Нужно {fmt(sv[2])} RCOIN", True)
-        grant_server(uid, tier)
-        text, markup = mining_view(uid)
-        await safe_edit(cb, text, markup)
-        return await ans(cb, f"Сервер «{sv[1]}» куплен!", True)
-    if parts[1] == "c":
-        pending = mining_sync(uid)
-        if pending <= 0:
-            return await ans(cb, "Пока нечего снимать", True)
-        if x("UPDATE users SET mine_pending=0 WHERE user_id=? AND mine_pending=?", (uid, pending))[0] != 1:
-            return await ans(cb, "Попробуй ещё раз", True)
-        over = add_coin(uid, pending)
-        text, markup = mining_view(uid)
-        await safe_edit(cb, text, markup)
-        note = f" (+{fmt(over)} в Архив)" if over else ""
-        return await ans(cb, f"+{fmt(pending - over)} RCOIN{note}", True)
-
-
-# ---------------------------- NFT-АРХИВ И АПГРЕЙДЕР ----------------------------
-UPG_CHANCE = {"common": 30, "uncommon": 40, "rare": 50, "epic": 60, "legendary": 70}
-RARITY_IDX = {r: i for i, r in enumerate(RARITIES)}
-PREMIUM_LOTS = [
-    ("Дух Нового года", "🎆", "legendary", 1_000_000_000),
-    ("Ёлка-мультивселенная", "🌌", "legendary", 850_000_000),
-    ("Золотой Дед Мороз", "👑", "legendary", 700_000_000),
-    ("Северное сияние Prime", "🌠", "epic", 500_000_000),
-    ("Кибер-снеговик 2077", "🤖", "epic", 500_000_000),
-    ("Хрустальная ёлка", "🎄", "rare", 250_000_000),
-]
-
-
-def archive_count() -> int:
-    return int(q("SELECT COUNT(*) c FROM nft_archive", one=True)["c"])
-
-
-def archive_add(nft: dict, price: int = 0) -> None:
-    x("INSERT INTO nft_archive(rarity,name,photo,model,background,price,created_at) VALUES(?,?,?,?,?,?,?)",
-      (nft["rarity"], nft["name"], nft.get("photo") or "🎁", nft.get("model") or "Стандартный",
-       nft.get("background") or "Обычный", int(price), now()))
-
-
-def archive_seed(n: int = 40) -> int:
-    """Наполняет NFT-архив, чтобы апгрейдер работал с первого дня."""
-    made = 0
-    if archive_count() < n:
-        per = max(2, n // len(RARITIES))
-        for rar in RARITIES:
-            for _ in range(per):
-                name, photo = random.choice(NFT_POOL[rar])
-                archive_add({"rarity": rar, "name": name, "photo": photo,
-                             "model": random.choice([m[0] for m in MODELS]),
-                             "background": random.choice([b[0] for b in BGS])})
-                made += 1
-    if not q("SELECT 1 FROM nft_archive WHERE price>=500000000", one=True):
-        for name, photo, rar, price in PREMIUM_LOTS:
-            archive_add({"rarity": rar, "name": name, "photo": photo,
-                         "model": "Космический", "background": "Галактика"}, price)
-            made += 1
-    return made
-
-
-def archive_take_nft(nid: int, uid: int) -> bool:
-    """NFT игрока → в архив (для @rubinarxiv и проигрыша в апгрейдере)."""
-    n = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (nid, uid), one=True)
-    if not n or nft_is_infinite(n) or n["for_sale"]:
-        return False
-    if x("DELETE FROM nft_items WHERE id=? AND owner_id=? AND for_sale=0", (nid, uid))[0] != 1:
-        return False
-    archive_add(n)
-    return True
-
-
-def upg_chance(n: dict, bet: int = 0) -> int:
-    return min(88, UPG_CHANCE.get(n["rarity"], 30) + min(10, max(0, int(bet)) // 100_000_000))
-
-
-def upg_stuck() -> int:
-    return int(q("SELECT COUNT(*) c FROM upg_log WHERE result='lose'", one=True)["c"])
-
-
-def upg_spin(uid: int, ids, bet: int = 0, target: str = "") -> dict:
-    """Апгрейдер: до 5 NFT игрока. Победа — подарок из архива (или коины), провал — NFT уходят в архив."""
-    if isinstance(ids, int):
-        ids = [ids]
-    ids = [int(i) for i in (ids or [])][:5]
-    if not ids:
-        return {"ok": False, "err": "Выбери NFT"}
-    rows = [r for r in (q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (i, uid), one=True) for i in ids) if r]
-    if len(rows) != len(ids):
-        return {"ok": False, "err": "NFT не найден"}
-    if any(nft_is_infinite(r) or r["for_sale"] for r in rows):
-        return {"ok": False, "err": "Эти NFT нельзя ставить"}
-    best = max(rows, key=lambda r: RARITY_IDX.get(r["rarity"], 0))
-    bet = max(0, min(int(bet or 0), MAX_BET))
-    chance = min(88, upg_chance(best, bet) + 5 * (len(rows) - 1))
-    if bet and not spend(uid, bet):
-        return {"ok": False, "err": "Недостаточно RCOIN для бонуса"}
-    stake = sum(nft_value(r) for r in rows)
-    for r in rows:
-        x("DELETE FROM nft_items WHERE id=? AND owner_id=? AND for_sale=0", (r["id"], uid))
-    if random.randint(1, 100) <= chance:
-        all_rows = q("SELECT * FROM nft_archive")
-        if target in RARITY_IDX:
-            pool = [r for r in all_rows if r["rarity"] == target] or \
-                   [r for r in all_rows if RARITY_IDX.get(r["rarity"], 0) >= RARITY_IDX[target]]
-        else:
-            pool = [r for r in all_rows if RARITY_IDX.get(r["rarity"], 0) >= RARITY_IDX.get(best["rarity"], 0)]
-        if not pool:
-            pool = sorted(all_rows, key=lambda r: -int(r.get("price") or 0))[:12]
-        if pool:
-            pick = random.choice(pool)
-            x("DELETE FROM nft_archive WHERE id=?", (pick["id"],))
-            new_id = make_nft(uid, pick["name"], pick["rarity"], pick["photo"], "Выиграно в апгрейдере",
-                              model=pick["model"], background=pick["background"])
-            x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
-              (uid, ids[0], best["rarity"], "win", chance, now()))
-            return {"ok": True, "win": True, "chance": chance, "nft_id": new_id, "name": pick["name"],
-                    "rarity": RARITY_NAME.get(pick["rarity"], pick["rarity"]), "url": f"/nft/{new_id}"}
-        coins = max(int(stake * 1.5), RARITY_BASE.get(best["rarity"], 50_000))
-        over = add_coin(uid, coins)
-        x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
-          (uid, ids[0], best["rarity"], "coins", chance, now()))
-        return {"ok": True, "win": True, "coins": coins - over, "archived": over, "chance": chance,
-                "name": f"{fmt(coins - over)} RCOIN", "rarity": "coins"}
-    for r in rows:
-        archive_add(r)
-    x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
-      (uid, ids[0], best["rarity"], "lose", chance, now()))
-    return {"ok": True, "win": False, "chance": chance, "msg": "NFT ушли в архив"}
-
-
-def api_archive_state(u, body):
-    uid = u["user_id"]
-    rows = q("SELECT * FROM nft_items WHERE owner_id=? AND for_sale=0 AND price>=0 ORDER BY id DESC LIMIT 40", (uid,))
-    return {"ok": True, "archive": archive_count(), "stuck": upg_stuck(), "chance": UPG_CHANCE,
-            "items": [{"id": r["id"], "name": r["name"], "rarity": RARITY_NAME.get(r["rarity"], r["rarity"]),
-                       "rt": r["rarity"], "value": nft_value(r), "url": f"/nft/{r['id']}"} for r in rows],
-            "gifts": [{"id": r["id"], "name": r["name"], "rarity": RARITY_NAME.get(r["rarity"], r["rarity"]),
-                       "price": int(r.get("price") or 0)}
-                      for r in q("SELECT * FROM nft_archive ORDER BY price DESC, id DESC LIMIT 12")]}
-
-
-def api_archive_spin(u, body):
-    try:
-        raw = body.get("ids")
-        ids = raw if isinstance(raw, list) else [body.get("id", 0)]
-        ids = [int(i) for i in ids if str(i).isdigit()]
-        bet = int(body.get("bet", 0) or 0)
-        target = str(body.get("target", "") or "")
-    except (TypeError, ValueError):
-        return w_err("Неверные данные")
-    return upg_spin(u["user_id"], ids, bet, target)
-
-
-def api_nft_to_archive(u, body):
-    try:
-        nid = int(body.get("id", 0))
-    except (TypeError, ValueError):
-        return w_err("Неверный NFT")
-    if not archive_take_nft(nid, u["user_id"]):
-        return w_err("NFT не найден или стоит на продаже")
-    return {"ok": True, "msg": "NFT пополнил архив"}
-
-
-def api_mining_state(u, body):
-    uid = u["user_id"]
-    pending = mining_sync(uid)
-    owned = {r["tier"]: r for r in mining_servers(uid)}
-    return {"ok": True, "pending": pending, "rate": mining_rate(uid),
-            "servers": [{"tier": t, "name": n, "cost": c, "per_day": p, "owned": t in owned,
-                         "left": max(0, owned[t]["expires_at"] - now()) if t in owned else 0}
-                        for t, n, c, p in MINING_SERVERS]}
-
-
-def api_mining_buy(u, body):
-    uid = u["user_id"]
-    try:
-        tier = int(body.get("tier", -1))
-    except (TypeError, ValueError):
-        return w_err("Неверный сервер")
-    sv = SERVER_BY_TIER.get(tier)
-    if not sv:
-        return w_err("Нет такого сервера")
-    if q("SELECT 1 FROM mining_servers WHERE user_id=? AND tier=? AND expires_at>?", (uid, tier, now()), one=True):
-        return w_err("Уже куплен")
-    if not spend(uid, sv[2]):
-        return w_err(f"Нужно {fmt(sv[2])} RCOIN")
-    grant_server(uid, tier)
-    return {"ok": True, "msg": f"Сервер «{sv[1]}» куплен"}
-
-
-def api_mining_collect(u, body):
-    uid = u["user_id"]
-    pending = mining_sync(uid)
-    if pending <= 0:
-        return w_err("Пока нечего снимать")
-    if x("UPDATE users SET mine_pending=0 WHERE user_id=? AND mine_pending=?", (uid, pending))[0] != 1:
-        return w_err("Попробуй ещё раз")
-    over = add_coin(uid, pending)
-    return {"ok": True, "got": pending - over, "archived": over, "msg": f"+{fmt(pending - over)} RCOIN"}
-
-
-async def invoice_handler(request: web.Request):
-    """Ссылка на оплату Stars для веб-приложения (донат, Premium, сервер)."""
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    tu = check_init(str(body.get("init", "")))
-    if not tu:
-        return web.json_response({"ok": False, "err": "Открой приложение через бота в Telegram"})
-    kind = body.get("kind")
-    try:
-        if kind == "prem":
-            title, desc, payload, stars = "RUBIN Premium", "Галочка, ранг «Лудоман», +50% к выигрышу", f"premium:{tu['id']}", PREMIUM_STARS
-        elif kind == "srv":
-            tier = int(body.get("tier", 0))
-            sv = SERVER_BY_TIER.get(tier)
-            if not sv:
-                return web.json_response({"ok": False, "err": "Нет такого сервера"})
-            title, desc, payload, stars = f"Сервер «{sv[1]}»", "30 дней работы", f"server:{tier}", SERVER_STARS
-        else:
-            stars = max(DONATE_MIN_STARS, int(body.get("stars", DONATE_MIN_STARS)))
-            title, desc, payload = f"{fmt(stars * DONATE_RATE)} RCOIN", "Пополнение баланса", f"donate:{stars * DONATE_RATE}"
-        link = await bot.create_invoice_link(title=title, description=desc, payload=payload, provider_token="",
-                                             currency="XTR", prices=[LabeledPrice(label=title[:32], amount=int(stars))])
-        return web.json_response({"ok": True, "link": link})
-    except Exception:
-        log.exception("invoice_handler")
-        return web.json_response({"ok": False, "err": "Не удалось создать счёт"})
-
-
-# ---------------------------- ПЕРЕДАЧА NFT НА @rubinarxiv ----------------------------
-_nft_transfer_orig = nft_transfer
-
-
-async def nft_transfer(uid: int, nid: int, target_token: str) -> str:
-    if (target_token or "").strip().lstrip("@").lower() in ("rubinarxiv", "rubin_archive"):
-        if not archive_take_nft(nid, uid):
-            return "NFT не найден, не твой или стоит на продаже."
-        return "✅ NFT отправлен в архив — его можно выиграть в апгрейдере."
-    return await _nft_transfer_orig(uid, nid, target_token)
-
-
-@dp.message(P("в архив", "вархив"))
-async def cmd_nft_to_archive(message: Message):
-    uid = message.from_user.id
-    p = message.text.split()
-    nid = 0
-    for token in p:
-        if token.startswith("#") and token[1:].isdigit():
-            nid = int(token[1:])
-    if not nid and len(p) >= 3 and p[2].lstrip("#").isdigit():
-        nid = int(p[2].lstrip("#"))
-    if not nid:
-        rows = q("SELECT id,name FROM nft_items WHERE owner_id=? ORDER BY id DESC LIMIT 8", (uid,))
-        if not rows:
-            return await message.reply("У тебя нет NFT.")
-        listing = "\n".join(f"• #{r['id']} — {esc(r['name'])}" for r in rows)
-        return await message.reply(box("🏛 <b>В NFT-АРХИВ</b>", listing, "Напиши: <code>в архив #12</code>"),
-                                   reply_markup=kb(*[[btn(f"#{r['id']} → архив", f"arx2:{r['id']}")] for r in rows[:6]]))
-    if archive_take_nft(nid, uid):
-        return await message.reply(box("🏛 <b>NFT В АРХИВЕ</b>", f"#{nid} теперь можно выиграть в апгрейдере."))
-    await message.reply("NFT не найден, не твой или стоит на продаже.")
-
-
-@dp.callback_query(F.data.startswith("arx2:"))
-async def cb_nft_to_archive(cb: CallbackQuery):
-    nid = int(cb.data.split(":")[1])
-    if archive_take_nft(nid, cb.from_user.id):
-        await safe_edit(cb, box("🏛 <b>NFT В АРХИВЕ</b>", f"#{nid} добавлен в апгрейдер."))
-        return await ans(cb, "В архиве", True)
-    await ans(cb, "Не получилось", True)
-
-
-@dp.message(P("нфтархив", "nftarchive"))
-async def cmd_nft_archive_info(message: Message):
-    get_user(message.from_user.id)
-    rows = [box("🏛 <b>NFT-АРХИВ</b>", f"В апгрейдере: <b>{archive_count()}</b> NFT",
-                f"Застряло (проигрыши): <b>{upg_stuck()}</b>",
-                f"Пополнить: передай NFT на {ARCHIVE_TG} или <code>в архив #id</code>")]
-    markup = None
-    if message.from_user.id == OWNER_ID:
-        markup = kb([btn("Пополнить на 20", "arx:fill", "treasury")])
-    await message.reply(rows[0], reply_markup=markup)
-
-
-@dp.callback_query(F.data == "arx:fill")
-async def cb_admin_archive(cb: CallbackQuery):
-    if cb.from_user.id != OWNER_ID:
-        return await ans(cb, "Нет доступа", True)
-    made = archive_seed(archive_count() + 20)
-    await ans(cb, f"Архив +{made} NFT", True)
-
-
-# ---------------------------- NFT: белая заглушка до улучшения, NFT из фото ----------------------------
-def _nft_blank_card(seed: int, title: str, rarity: str, level: int) -> bytes:
-    """Белая карточка неулучшенного NFT: фото появится после улучшения."""
-    w, h = 1280, 720
-    accent = NFT_RARITY_COLOR.get(rarity, (200, 190, 255))
-    im = Image.new("RGBA", (w, h), (249, 250, 253, 255))
-    d = ImageDraw.Draw(im, "RGBA")
-    for y in range(h):
-        k = y / h
-        d.line((0, y, w, y), fill=(int(250 - 8 * k), int(251 - 8 * k), int(254 - 6 * k), 255))
-    d.rounded_rectangle((w // 2 - 210, 170, w // 2 + 210, 520), 44, outline=(206, 210, 222, 255), width=4)
-    d.ellipse((w // 2 - 58, 250, w // 2 + 58, 366), outline=(178, 186, 204, 255), width=7)
-    d.arc((w // 2 - 26, 292, w // 2 + 26, 344), 200, 340, fill=(178, 186, 204, 255), width=7)
-    d.text((w // 2, 420), "НЕ УЛУЧШЕН", font=_nft_font(True, 44), fill=(118, 128, 148, 255), anchor="mm")
-    d.text((w // 2, 470), "Улучши NFT, чтобы открыть арт", font=_nft_font(False, 24), fill=(152, 160, 178, 255), anchor="mm")
-    _nft_top_pills(im, seed)
-    _nft_bottom_labels(im, title, rarity, "Ожидает улучшения", accent)
-    _nft_frame(im, rarity)
-    out = io.BytesIO()
-    im.convert("RGB").save(out, format="PNG", optimize=True)
-    return out.getvalue()
-
-
-def _nft_photo_card(raw: bytes, title: str, rarity: str, seed: int = 0) -> bytes:
-    """Карточка NFT из загруженного фото: размытый фон + фото + рамка."""
-    w, h = 1280, 720
-    accent = NFT_RARITY_COLOR.get(rarity, (200, 190, 255))
-    src = Image.open(io.BytesIO(raw)).convert("RGB")
-    cover = src.copy()
-    scale = max(w / cover.width, h / cover.height)
-    cover = cover.resize((int(cover.width * scale) + 1, int(cover.height * scale) + 1), Image.LANCZOS)
-    cover = cover.crop(((cover.width - w) // 2, (cover.height - h) // 2, (cover.width - w) // 2 + w, (cover.height - h) // 2 + h))
-    im = ImageEnhance.Brightness(cover.filter(ImageFilter.GaussianBlur(26))).enhance(0.45).convert("RGBA")
-    inner = min(h - 220, w - 260)
-    photo = src.copy()
-    scale = inner / max(photo.width, photo.height)
-    photo = photo.resize((max(1, int(photo.width * scale)), max(1, int(photo.height * scale))), Image.LANCZOS)
-    px, py = (w - photo.width) // 2, (h - photo.height) // 2 - 20
-    d = ImageDraw.Draw(im, "RGBA")
-    d.rounded_rectangle((px - 10, py - 10, px + photo.width + 10, py + photo.height + 10), 26,
-                        fill=(0, 0, 0, 120), outline=accent + (200,), width=3)
-    im.paste(photo, (px, py))
-    _nft_top_pills(im, int(seed) or int.from_bytes(hashlib.md5(raw[:4096]).digest()[:4], "big"))
-    _nft_bottom_labels(im, title, rarity, "Фото владельца", accent)
-    _nft_frame(im, rarity)
-    out = io.BytesIO()
-    im.convert("RGB").save(out, format="PNG", optimize=True)
-    return out.getvalue()
-
-
-_png_nft_orig = png_nft
-
-
-def png_nft(seed: int, title: str, photo: str = "", model: str = "", background: str = "",
-            rarity: str = "common", level: int = 1) -> bytes:
-    if photo == "blank":
-        return _nft_blank_card(seed, title, rarity, level)
-    try:
-        if photo == "photo":
-            fp = NFT_DIR / f"photo_{seed}.png"
-            if fp.is_file():
-                return _nft_photo_card(fp.read_bytes(), title, rarity, seed)
-        elif photo and str(photo).lower().endswith((".png", ".jpg", ".jpeg")) and (NFT_DIR / str(photo)).is_file():
-            return _nft_photo_card((NFT_DIR / str(photo)).read_bytes(), title, rarity, seed)
-    except Exception:
-        log.exception("photo nft card")
-    return _png_nft_orig(seed, title, photo, model, background, rarity, level)
-
-
-def gift_open(uid: int, gid: int) -> Optional[int]:
-    """Открытие бокса: NFT без фото (белый фон) — арт появится после улучшения."""
-    g = q("SELECT * FROM gifts WHERE id=?", (gid,), one=True)
-    if not g or g["used"] or g["owner_id"] not in (0, uid):
-        return None
-    if x("UPDATE gifts SET used=1, used_by=? WHERE id=? AND used=0 AND owner_id IN (0,?)", (uid, gid, uid))[0] != 1:
-        return None
-    name, _emoji = random.choice(NFT_POOL[g["rarity"]] if g["rarity"] in NFT_POOL else NFT_POOL["common"])
-    return make_nft(uid, name, g["rarity"], "blank", "Открыто из коллекционного бокса")
-
-
-async def _create_photo_nft(target_uid: int, photo, caption: str) -> Optional[int]:
-    parts = [p.strip() for p in (caption or "").split(maxsplit=2)]
-    title = parts[1][:30] if len(parts) > 1 and parts[1].lower() not in RARITY_BASE else "Фото NFT"
-    rarity = next((p.lower() for p in parts[1:] if p.lower() in RARITY_BASE), "rare")
-    try:
-        f = await bot.get_file(photo.file_id)
-        buf = await bot.download_file(f.file_path)
-        raw = buf.read() if hasattr(buf, "read") else bytes(buf)
-    except Exception:
-        log.exception("nft photo download")
-        return None
-    nid = make_nft(target_uid, title, rarity, "photo", "NFT из личного фото", RARITY_BASE[rarity],
-                   model="Призрачный", background="Галактика")
-    try:
-        NFT_DIR.mkdir(parents=True, exist_ok=True)
-        (NFT_DIR / f"photo_{nid}.png").write_bytes(raw)
-        card = _nft_photo_card(raw, title, rarity, nid)
-        kv_set(f"nftpng:{nid}", base64.b64encode(card).decode("ascii"))
-    except Exception:
-        log.exception("nft photo save")
-    return nid
-
-
-def _is_nft_photo(message: Message) -> bool:
-    cap = (message.caption or "").strip().lower()
-    has_photo = bool(message.photo) or bool(message.reply_to_message and message.reply_to_message.photo)
-    return has_photo and cap.startswith(("нфт", "nft", "фото"))
-
-
-@dp.message(_is_nft_photo)
-async def cmd_nft_from_photo(message: Message):
-    """Владелец: фото с подписью «нфт Название редкость @юзер» — NFT по своему фото себе или игроку."""
-    if not is_admin(message.from_user.id):
-        return await message.reply(f"{E('lock')} Только для администрации.")
-    photo = message.photo[-1] if message.photo else message.reply_to_message.photo[-1]
-    target = message.from_user.id
-    for token in (message.caption or "").split():
-        if token.startswith("@") or token.isdigit():
-            t = find_user(token)
-            if t:
-                target = t["user_id"]
-    nid = await _create_photo_nft(target, photo, re.sub(r"@\w+", "", message.caption or ""))
-    if not nid:
-        return await message.reply("Не удалось скачать фото.")
-    n = q("SELECT * FROM nft_items WHERE id=?", (nid,), one=True)
-    caption = box("🎨 <b>NFT ИЗ ФОТО ГОТОВ</b>", nft_card(n), f"Номер: <code>#{nid}</code> · владелец: <code>{target}</code>")
-    try:
-        raw = png_nft(nid, n["name"], n["photo"], n["model"], n["background"], n["rarity"], n["level"])
-        await message.reply_photo(BufferedInputFile(raw, filename=f"nft_{nid}.png"), caption=caption)
-    except Exception:
-        await message.reply(caption)
-
-
-# ---------------------------- ДОНАТ (Stars) И ОПЛАТА ----------------------------
-async def stars_invoice(uid: int, stars: int, title: str, description: str, payload: str) -> bool:
-    try:
-        await bot.send_invoice(chat_id=uid, title=title, description=description[:255], payload=payload,
-                               provider_token="", currency="XTR", prices=[LabeledPrice(label=title[:32], amount=int(stars))])
-        return True
-    except Exception as e:
-        log.warning("invoice %s: %s", payload, e)
-        try:
-            await bot.send_message(uid, "Не удалось создать счёт. Открой диалог с ботом и попробуй снова.")
-        except Exception:
-            pass
-        return False
-
-
-async def _donate_invoice(uid: int, stars: int) -> bool:
-    stars = int(stars)
-    if stars < DONATE_MIN_STARS:
-        await _dm(uid, f"Минимальная покупка — {DONATE_MIN_STARS} ⭐.")
-        return False
-    coins = stars * DONATE_RATE
-    return await stars_invoice(uid, stars, "Пополнение RCOIN", f"{fmt(coins)} RCOIN за {stars} ⭐", f"donate:{coins}")
-
-
-def donate_text(uid: int) -> str:
-    u = get_user(uid)
-    return (f"{E('donate')} <b>ПОПОЛНЕНИЕ RCOIN</b>\n\n{E('balance')} Баланс: <b>{fmt(u['balance_coin'])}</b> RCOIN\n"
-            f"{E('treasury')} Архив: {fmt(u.get('archive_coin') or 0)}\n\n"
-            f"⭐ <b>10 звёзд</b> → {fmt(10 * DONATE_RATE)} RCOIN\n⭐ <b>100 звёзд</b> → {fmt(100 * DONATE_RATE)} RCOIN\n"
-            f"Минимум {DONATE_MIN_STARS} ⭐. Любая сумма: <code>донат 25</code>")
-
-
-def donate_kb() -> InlineKeyboardMarkup:
-    return kb([btn("10 ⭐ → 100кк", "don:buy:10", "star")], [btn("100 ⭐ → 1ккк", "don:buy:100", "star")],
-              [btn("Своя сумма", "don:stars", "donate")],
-              [btn(f"RUBIN Premium · {PREMIUM_STARS} ⭐", "don:premium", "diamond")],
-              [btn("Назад", "menu:main", "door")])
-
-
-@dp.message(P("донат", "donate"))
-async def cmd_donate_new(message: Message):
-    get_user(message.from_user.id)
-    p = message.text.split()
-    if len(p) >= 2 and p[1].isdigit():
-        await _donate_invoice(message.from_user.id, int(p[1]))
-        return
-    await message.reply(donate_text(message.from_user.id), reply_markup=donate_kb())
-
-
-@dp.message(P("премиум", "premium"))
-async def cmd_premium(message: Message):
-    get_user(message.from_user.id)
-    await stars_invoice(message.from_user.id, PREMIUM_STARS, "RUBIN Premium",
-                        "Галочка «Лудоман», +50% к выигрышу, премиум-эмодзи", f"premium:{message.from_user.id}")
-
-
-@dp.callback_query(F.data.startswith("don:buy:"))
-async def cb_don_preset(cb: CallbackQuery):
-    await _donate_invoice(cb.from_user.id, int(cb.data.split(":")[2]))
-    await ans(cb)
-
-
-@dp.callback_query(F.data == "don:premium")
-async def cb_don_premium(cb: CallbackQuery):
-    if is_premium(cb.from_user.id):
-        return await ans(cb, "Premium уже активен", True)
-    await stars_invoice(cb.from_user.id, PREMIUM_STARS, "RUBIN Premium",
-                        "Галочка «Лудоман», +50% к выигрышу, премиум-эмодзи", f"premium:{cb.from_user.id}")
-    await ans(cb, "Счёт выставлен")
-
-
-@dp.callback_query(F.data == "don:stars")
-async def cb_don_custom(cb: CallbackQuery, state: FSMContext):
-    await ask(cb, state, "stars", f"Сколько звёзд ⭐ потратить? Минимум {DONATE_MIN_STARS}. 1 ⭐ = {fmt(DONATE_RATE)} RCOIN.")
-
-
-@flow("stars")
-async def f_stars_new(m: Message, state: FSMContext, d, txt):
-    if not txt.isdigit() or not DONATE_MIN_STARS <= int(txt) <= 100000:
-        return await m.reply(f"Введи целое число звёзд, не меньше {DONATE_MIN_STARS}.")
-    if await _donate_invoice(m.from_user.id, int(txt)):
-        await state.clear()
-
-
-@dp.message(F.successful_payment)
-async def on_paid_new(message: Message):
-    sp = message.successful_payment
-    if kv_get("pay:" + sp.telegram_payment_charge_id):
-        return
-    kv_set("pay:" + sp.telegram_payment_charge_id, "1")
-    uid = message.from_user.id
-    get_user(uid)
-    payload = sp.invoice_payload or ""
-    if payload.startswith("premium:"):
-        set_premium(uid, 30 * 86400)
-        give_badge(uid, "blue")
-        return await message.reply(box("💎 <b>RUBIN PREMIUM АКТИВЕН</b>", "30 дней премиума и голубая галочка",
-                                       "Ранг: <b>Лудоман</b> (ранг от админа не меняется)", "+50% к выигрышу · бонус ×2"))
-    if payload.startswith("server:"):
-        try:
-            tier = int(payload.split(":")[1])
-        except (ValueError, IndexError):
-            tier = -1
-        sv = SERVER_BY_TIER.get(tier)
-        if sv and grant_server(uid, tier):
-            return await message.reply(box("🖥 <b>СЕРВЕР КУПЛЕН</b>", f"«{sv[1]}» на 30 дней",
-                                           f"Доход: {fmt(sv[3])} RCOIN/сутки", "Забирай добычу в разделе «Майнинг»"))
-        return
-    if payload.startswith("donate:"):
-        coins = sp.total_amount * DONATE_RATE
-        over = add_coin(uid, coins)
-        note = f"\n🏛 Сверх лимита в Архив: {fmt(over)}" if over else ""
-        return await message.reply(box(f"{E('star')} <b>ПОПОЛНЕНИЕ УСПЕШНО!</b>", f"💰 +{fmt(coins - over)} RCOIN{note}", "Спасибо! 🎉"))
-    rbp = sp.total_amount * 5     # старые счета на RBP
-    x("UPDATE users SET balance_point=balance_point+? WHERE user_id=?", (rbp, uid))
-    await message.reply(box(f"{E('star')} <b>ПОПОЛНЕНИЕ УСПЕШНО!</b>", f"💎 +{fmt(rbp)} RBP", "Спасибо! 🎉"))
-
-
-# ---------------------------- ПРИВАТНЫЕ КОМНАТЫ С КОДОМ ----------------------------
-ROOM_MAX = 6
-
-
-def room_get(code: str) -> Optional[Dict[str, Any]]:
-    r = q("SELECT * FROM rooms WHERE code=?", (code.upper().strip(),), one=True)
-    if r:
-        try:
-            r["players"] = json.loads(r["players"] or "[]")
-        except Exception:
-            r["players"] = []
-    return r
-
-
-def room_save(code: str, players: list, status: str):
-    x("UPDATE rooms SET players=?, status=? WHERE code=?", (json.dumps(players), status, code))
-
-
-def room_create(uid: int, bet: int) -> str:
-    bet = int(bet)
-    if bet <= 0 or bet > MAX_BET or not spend(uid, bet):
-        return ""
-    code = gen_code(6, string.digits)
-    x("INSERT INTO rooms(code,owner_id,bet,players,status,created_at) VALUES(?,?,?,?,?,?)",
-      (code, uid, bet, json.dumps([{"id": uid, "bet": bet}]), "wait", now()))
-    return code
-
-
-def room_join(uid: int, code: str) -> tuple:
-    r = room_get(code)
-    if not r:
-        return False, "Комната не найдена."
-    if r["status"] != "wait":
-        return False, "Игра в этой комнате уже началась."
-    players = r["players"]
-    if any(p["id"] == uid for p in players):
-        return False, "Ты уже в комнате."
-    if len(players) >= ROOM_MAX:
-        return False, "Комната заполнена."
-    if not spend(uid, int(r["bet"])):
-        return False, f"Нужно {fmt(r['bet'])} RCOIN — ставка комнаты."
-    players.append({"id": uid, "bet": int(r["bet"])})
-    room_save(code, players, "wait")
-    r["players"] = players
-    return True, r
-
-
-async def room_play(code: str):
-    r = room_get(code)
-    if not r or r["status"] != "wait" or len(r["players"]) < 2:
-        return
-    players = r["players"]
-    room_save(code, players, "play")
-    ids = [p["id"] for p in players]
-    bets = {p["id"]: int(p["bet"]) for p in players}
-    pot = sum(bets.values())
-    rake = pot // 10
-    prize = pot - rake
-    winner = random.choices(ids, weights=[bets[i] for i in ids])[0]
-    await asyncio.sleep(1.2)
-    treasury_add(rake)
-    for uid in ids:
-        settle(uid, "room", bets[uid], prize if uid == winner else 0, "room " + code)
-    txt = box("🎉 <b>ПРИВАТНАЯ КОМНАТА</b>", f"🔑 Код: <code>{code}</code>", f"🏆 Победитель: {uname(get_user(winner), False)}",
-              f"💰 Банк: {fmt(pot)} · выигрыш: <b>{fmt(prize)}</b> RCOIN")
-    for uid in ids:
-        await _dm(uid, txt)
-        await asyncio.sleep(0.05)
-
-
-def room_view(uid: int) -> str:
-    mine = q("SELECT * FROM rooms WHERE owner_id=? AND status='wait' ORDER BY created_at DESC LIMIT 1", (uid,), one=True)
-    return box("🔐 <b>ПРИВАТНАЯ КОМНАТА</b>", "Создай комнату, скинь другу код — и играйте на равных.",
-               "До 6 игроков · одинаковая ставка · 10% в казну.",
-               f"Твоя открытая комната: <code>{mine['code']}</code> · {fmt(mine['bet'])}" if mine else "Открытых комнат нет.")
-
-
-def room_kb() -> InlineKeyboardMarkup:
-    return kb([btn("Создать комнату", "room:new", "games")], [btn("Войти по коду", "room:join", "door")],
-              [btn("Назад", "menu:main", "door")])
-
-
-@dp.message(P("комната", "приват", "room"))
-async def cmd_room(message: Message):
-    uid = message.from_user.id
-    get_user(uid)
-    p = message.text.split()
-    if len(p) >= 2 and p[1].lower() in ("создать", "create"):
-        bet = parse_amount(p[2], get_user(uid)["balance_coin"]) if len(p) >= 3 else 0
-        if bet <= 0 or bet > MAX_BET:
-            return await message.reply(f"Ставка от 1 до {fmt(MAX_BET)}. Пример: <code>комната создать 100к</code>")
-        code = room_create(uid, bet)
-        if not code:
-            return await message.reply(f"{E('lock')} Недостаточно RCOIN.")
-        return await message.reply(box("🔐 <b>КОМНАТА СОЗДАНА</b>", f"Код: <code>{code}</code>", f"Ставка: {fmt(bet)} RCOIN",
-                                       f"Друг входит: <code>комната войти {code}</code>"),
-                                   reply_markup=kb([btn("Позвать друга", url=deeplink("room_" + code))]))
-    if len(p) >= 3 and p[1].lower() in ("войти", "join"):
-        code = re.sub(r"\D", "", p[2])[:6]
-        okj, res = room_join(uid, code)
-        if not okj:
-            return await message.reply(f"{E('lock')} {res}")
-        await message.reply(box("✅ <b>ТЫ В КОМНАТЕ</b>", f"Код: <code>{code}</code>", f"Игроков: {len(res['players'])}/{ROOM_MAX}",
-                                f"Ставка: {fmt(res['bet'])}"))
-        if len(res["players"]) >= 2:
-            asyncio.create_task(room_play(code))
-        return
-    await message.reply(room_view(uid), reply_markup=room_kb())
-
-
-@dp.callback_query(F.data == "room:new")
-async def cb_room_new(cb: CallbackQuery, state: FSMContext):
-    await ask(cb, state, "room_bet", "Ставка комнаты? Например <code>100к</code>.")
-
-
-@dp.callback_query(F.data == "room:join")
-async def cb_room_join(cb: CallbackQuery, state: FSMContext):
-    await ask(cb, state, "room_code", "Введи код комнаты (6 цифр).")
-
-
-@flow("room_bet")
-async def f_room_bet(m: Message, state: FSMContext, d, txt):
-    bet = parse_amount(txt, get_user(m.from_user.id)["balance_coin"])
-    if bet <= 0 or bet > MAX_BET:
-        return await m.reply(f"Ставка от 1 до {fmt(MAX_BET)}.")
-    code = room_create(m.from_user.id, bet)
-    if not code:
-        return await m.reply(f"{E('lock')} Недостаточно RCOIN.")
-    await state.clear()
-    await m.reply(box("🔐 <b>КОМНАТА СОЗДАНА</b>", f"Код: <code>{code}</code>", f"Ставка: {fmt(bet)}",
-                      f"Друг входит: <code>комната войти {code}</code>"))
-
-
-@flow("room_code")
-async def f_room_code(m: Message, state: FSMContext, d, txt):
-    code = re.sub(r"\D", "", txt)[:6]
-    if len(code) != 6:
-        return await m.reply("Код — 6 цифр.")
-    okj, res = room_join(m.from_user.id, code)
-    if not okj:
-        return await m.reply(res)
-    await state.clear()
-    await m.reply(box("✅ <b>ТЫ В КОМНАТЕ</b>", f"Код: <code>{code}</code>", f"Игроков: {len(res['players'])}/{ROOM_MAX}"))
-    if len(res["players"]) >= 2:
-        asyncio.create_task(room_play(code))
-
-
-# ---------------------------- ГЛАВНОЕ МЕНЮ И РАЗДЕЛЫ ----------------------------
-def main_kb(uid: int, private: bool) -> InlineKeyboardMarkup:
-    u = get_user(uid)
-    avail, _ = bonus_state(u)
-    rows = []
-    if avail:
-        rows.append([btn(f"Получить бонус {fmt(BONUS_AMOUNT)}", "bonus:get", "donate")])
-    rows += [
-        [btn("Игры", "menu:games", "games"), btn("Профиль", "menu:profile", "profile")],
-        [btn("Ивенты", "menu:events", "star"), btn("Склад", "menu:stash", "diamond")],
-        [btn("Маркет", "menu:market", "market"), btn("Банк", "menu:bank", "bank")],
-        [btn("Майнинг", "menu:mining", "miner"), btn("Архив", "menu:archive", "treasury")],
-        [btn("Комнаты", "menu:rooms", "games"), btn("Санта-босс", "ev:boss", "crash")],
-        [btn("Донат", "menu:donate", "donate"), btn("Заработать", "menu:earn", "balance")],
-    ]
-    if daily5_available(uid):
-        rows.append([btn("Ежедневный 5×5", "menu:db5", "question")])
-    if private and WEBAPP_URL:
-        rows.append([btn("🌐 Веб-апп: арена, апгрейдер, майнинг", web=WEBAPP_URL)])
-    rows.append([btn("Топ", "menu:top", "star"), btn("Помощь", "menu:help", "question")])
-    return kb(*rows)
-
-
-async def v_mining_menu(uid: int, private: bool):
-    return mining_view(uid)
-
-
-async def v_archive_menu(uid: int, private: bool):
-    return archive_view(uid), archive_kb(uid)
-
-
-async def v_rooms_menu(uid: int, private: bool):
-    return room_view(uid), room_kb()
-
-
-async def v_donate_menu(uid: int, private: bool):
-    return donate_text(uid), donate_kb()
-
-
-VIEWS["mining"] = v_mining_menu
-VIEWS["archive"] = v_archive_menu
-VIEWS["rooms"] = v_rooms_menu
-VIEWS["donate"] = v_donate_menu
-
-
-# ---------------------------- РАНГ ОТ АДМИНА НЕ ЗАТИРАЕТСЯ ГАЛОЧКОЙ ----------------------------
-_admin_exec_orig = admin_exec
-
-
-def admin_exec(action: str, tid, a, by: int) -> str:
-    res = _admin_exec_orig(action, tid, a, by)
-    if action.startswith("rank_") and tid and not str(res).startswith(("❌", "⛔")):
-        x("UPDATE users SET rank_manual=? WHERE user_id=?", (0 if action == "rank_clear" else 1, tid))
-    return res
-
-
-_sync_badge_rank_orig = sync_badge_rank
-
-
-def sync_badge_rank(uid: int):
-    if int(get_user(uid).get("rank_manual") or 0):
-        return None
-    return _sync_badge_rank_orig(uid)
-
-
-# ---------------------------- NFT-КАРТИНКА ОБНОВЛЯЕТСЯ ПОСЛЕ УЛУЧШЕНИЯ ----------------------------
-def _nft_sig(row: dict) -> str:
-    raw = "|".join(str(row.get(k, "")) for k in ("photo", "model", "background", "rarity", "level", "name"))
-    return hashlib.md5(raw.encode()).hexdigest()[:10]
-
-
-async def nft_asset(request: web.Request):
-    try:
-        nid = int(request.match_info["nid"])
-    except (ValueError, TypeError):
-        raise web.HTTPNotFound()
-    row = q("SELECT id,photo,name,model,background,rarity,level FROM nft_items WHERE id=?", (nid,), one=True)
-    if not row:
-        raise web.HTTPNotFound()
-    head = {"Cache-Control": "public, max-age=60"}
-    cached = kv_get(f"nftpng:{nid}")
-    if cached and (nid == OWNER_NFT_ID or kv_get(f"nftsig:{nid}") == _nft_sig(row)):
-        try:
-            return web.Response(body=base64.b64decode(cached, validate=True), content_type="image/png", headers=head)
-        except Exception:
-            log.warning("NFT PNG повреждён: %s", nid)
-    try:
-        raw = png_nft(nid, row["name"], row.get("photo", ""), row.get("model", ""), row.get("background", ""),
-                      row.get("rarity", "common"), int(row.get("level", 1)))
-        kv_set(f"nftpng:{nid}", base64.b64encode(raw).decode("ascii"))
-        kv_set(f"nftsig:{nid}", _nft_sig(row))
-        return web.Response(body=raw, content_type="image/png", headers=head)
-    except Exception:
-        log.exception("nft_asset %s", nid)
-    return web.Response(text=svg_nft(nid, row["name"]), content_type="image/svg+xml", headers=head)
-
-
-def nft_public_url(url: str) -> str:
-    if not url:
-        return ""
-    if url.startswith("http"):
-        return url
-    if url.startswith("db:") and WEBAPP_URL:
-        try:
-            nid = int(url.split(":", 1)[1])
-        except (TypeError, ValueError):
-            return ""
-        row = q("SELECT photo,name,model,background,rarity,level FROM nft_items WHERE id=?", (nid,), one=True) or {}
-        return f"{WEBAPP_URL}/nft/{nid}?v={_nft_sig(row)}"
-    return ""
-
-
-# ---------------------------- БЭКАП БАЗЫ ВЛАДЕЛЬЦУ ----------------------------
-def backup_db() -> str:
-    """Копия SQLite-базы в backups/ (для Postgres не нужна — база живёт на стороне Neon/Supabase)."""
-    if DATABASE_URL:
-        return ""
-    src = Path(DB_FILE)
-    if not src.exists():
-        return ""
-    try:
-        dst_dir = Path("backups")
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        dst = dst_dir / f"{src.stem}-{datetime.now(MSK):%Y%m%d-%H%M%S}.db"
-        s_conn = sqlite3.connect(str(src))
-        d_conn = sqlite3.connect(str(dst))
-        try:
-            s_conn.backup(d_conn)
-        finally:
-            d_conn.close()
-            s_conn.close()
-        for old in sorted(dst_dir.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True)[12:]:
-            old.unlink(missing_ok=True)
-        return str(dst)
-    except Exception:
-        log.exception("backup_db")
-        return ""
-
-
-async def backup_to_owner():
-    while True:
-        await asyncio.sleep(3 * 3600)
-        try:
-            path = backup_db()
-            if path and bot and OWNER_ID:
-                await bot.send_document(OWNER_ID, FSInputFile(path), caption="🗄 Бэкап базы RCOIN")
-        except Exception:
-            log.exception("backup_to_owner")
-
-
-_main_orig = main
-
-
-async def main():
-    asyncio.create_task(cap_sweeper())
-    asyncio.create_task(backup_to_owner())
-    await _main_orig()
-
-
-# ---------------------------- ПОРЯДОК ОБРАБОТЧИКОВ ----------------------------
-def _fix_handler_order():
-    # «Команда не найдена» ловила ЛЮБОЙ текст на «/» раньше поздних обработчиков (/mining, /archive, /zp, /badges...).
-    mh = dp.message.handlers
-    unk = [h for h in mh if getattr(h.callback, "__name__", "") == "unknown_command"]
-    for h in unk:
-        mh.remove(h)
-    mh.extend(unk)
-    # «Чеканить NFT» (ev:mint) перехватывался общим обработчиком ev: и не делал ничего.
-    ch = dp.callback_query.handlers
-    mint = [h for h in ch if getattr(h.callback, "__name__", "") == "cb_ev_mint"]
-    idx = next((i for i, h in enumerate(ch) if getattr(h.callback, "__name__", "") == "cb_events"), None)
-    if mint and idx is not None:
-        for h in mint:
-            ch.remove(h)
-        ch[idx:idx] = mint
-
-
-_fix_handler_order()
-
-
-# =====================================================================
-#   ЧАСТЬ 2: новогодние игры · приватная арена по приглашению ·
-#   быстрые чеки · вывод NFT · генерация NFT в маркет · исправления
-# =====================================================================
-
-# ---------------------------- НОВОГОДНИЕ ИГРЫ (ещё 8) ----------------------------
-def _mk_game(nonzero, zero_label, rtp=0.955):
-    """Собирает таблицу исходов так, чтобы отдача игры была ровно rtp (например 95.5%)."""
-    s = sum(m * w for _, m, w in nonzero)
-    total = s / rtp
-    zero_w = max(1.0, total - sum(w for _, _, w in nonzero))
-    outs = [(zero_label, 0.0)] + [(n, m) for n, m, _ in nonzero]
-    weights = [zero_w] + [w for _, _, w in nonzero]
-    return outs, weights
-
-
-NEW_SNOW = {}
-_NEW_GAMES = [
-    (7, "garland", "Гирлянда", "💡", 10_000, "Зажги огни: до x25",
-     [("Мигает", 0.5, 22), ("Горит ровно", 1.5, 14), ("Радужный режим", 3, 8), ("Золотая гирлянда", 8, 3.5), ("Мега-огни", 25, 0.5)], "Всё погасло"),
-    (8, "cracker", "Хлопушка", "🎉", 10_000, "Дёрни за шнурок: до x30",
-     [("Конфетти", 1, 18), ("Серпантин", 2, 10), ("Золотой дождь", 4, 6), ("Фейерверк внутри", 10, 2.5), ("Мега-хлопушка", 30, 0.3)], "Пустая хлопушка"),
-    (9, "baubles", "Ёлочные шары", "🔮", 10_000, "Повесь шары на ёлку: до x20",
-     [("Один шар", 0.5, 20), ("Пара шаров", 1.2, 15), ("Тройка шаров", 2.5, 10), ("Целый ряд", 6, 6), ("Вся ёлка", 20, 1)], "Шары разбились"),
-    (10, "wish", "Загадай желание", "🌠", 15_000, "Дед Мороз слышит всех: до x50",
-     [("Мандаринка", 0.8, 18), ("Подарок", 2, 13), ("Большой подарок", 5, 9), ("Чудо", 15, 4.2), ("Исполнено всё", 50, 0.8)], "Желание не сбылось"),
-    (11, "carols", "Колядки", "🎶", 10_000, "Спой у соседей: до x40",
-     [("Тихий хор", 1, 28), ("Слаженный хор", 2, 15), ("Рождественский хор", 3, 8), ("Ангельский хор", 9, 4.7), ("Хор на весь город", 40, 0.3)], "Прогнали с крыльца"),
-    (12, "sled", "Санки с горки", "🛷", 10_000, "Скатись быстрее всех: до x15",
-     [("Короткий спуск", 0.5, 20), ("Хороший спуск", 1.4, 20), ("Длинный спуск", 2.2, 12), ("Трасса мечты", 5, 7), ("Рекорд горы", 15, 1)], "Застрял в сугробе"),
-    (13, "fireworks", "Салют", "🎆", 20_000, "Запусти залп: до x35",
-     [("Искра", 1, 14), ("Залп", 2.5, 12), ("Каскад", 6, 9), ("Праздничный салют", 12, 5), ("Салют века", 35, 1.5)], "Осечка"),
-    (14, "chimes", "Куранты", "🕛", 15_000, "Успей загадать до 12-го удара: до x24",
-     [("Первый удар", 1, 22), ("Половина боя", 1.6, 13), ("Бой часов", 3.5, 9), ("Полночь", 8, 5), ("С Новым годом!", 24, 1)], "Опоздал"),
-]
-for _i, _key, _name, _icon, _min, _desc, _nz, _zero in _NEW_GAMES:
-    _outs, _w = _mk_game(_nz, _zero)
-    NEW_SNOW[_key] = {"idx": _i, "name": _name, "icon": _icon, "min": _min, "outs": _outs, "w": _w}
-    SNOW_GAMES[_i] = {"key": _key, "name": _name, "bp": (max(m for _, m, _ in _nz),) * 2, "max": 0, "min": _min, "desc": _desc}
-EV_ALIASES.update({"гирлянда": "garland", "хлопушка": "cracker", "шары": "baubles", "желание": "wish",
-                   "колядки": "carols", "санки": "sled", "салют": "fireworks", "куранты": "chimes",
-                   "8": "garland", "9": "cracker", "10": "baubles", "11": "wish", "12": "carols",
-                   "13": "sled", "14": "fireworks", "15": "chimes"})
-
-_run_snow_orig = run_snow
-
-
-def run_snow(uid: int, bet: int, key: str) -> str:
-    g = NEW_SNOW.get(key)
-    if not g:
-        return _run_snow_orig(uid, bet, key)
-    if bet < g["min"]:
-        return f"Минимальная ставка {fmt(g['min'])} RCOIN"
-    if bet > MAX_BET:
-        return f"Максимальная ставка {fmt(MAX_BET)} RCOIN"
-    if not spend(uid, bet):
-        return "Недостаточно RCOIN"
-    label, mult = random.choices(g["outs"], weights=g["w"])[0]
-    payout = int(bet * mult)
-    settle(uid, key, bet, payout, label)
-    detail = f"{g['icon']} {label}" + (f" · x{mult:g}" if mult else "")
-    if payout > bet:
-        ev_add_pot(payout // 20)
-        detail += f"\n{E('item_7')} В джекпот ивентов ушло {fmt(payout // 20)}"
-    bal = get_user(uid)["balance_coin"]
-    head = f"{E('win')} <b>ПОБЕДА!</b> +{fmt(payout - bet)} RCOIN" if payout > bet else (
-        f"{E('check')} <b>Возврат.</b>" if payout == bet else f"{E('lose')} <b>Не повезло.</b>")
-    return f"{head}\n<blockquote>{detail}</blockquote>\n{E('balance')} Баланс: <b>{fmt(bal)}</b> RCOIN"
-
-
-@dp.message(P("гирлянда", "хлопушка", "шары", "желание", "колядки", "санки", "салют", "куранты"))
-async def cmd_snow_games2(message: Message):
-    key = EV_ALIASES.get(first_word(message.text))
-    parts = message.text.split()
-    u = get_user(message.from_user.id)
-    bet = parse_amount(parts[1], min(u["balance_coin"], MAX_BET)) if len(parts) > 1 else 0
-    if not key or bet <= 0:
-        t, k = ev_games_view(message.from_user.id)
-        return await message.reply(t, reply_markup=k)
-    ev_award_snow(message.from_user.id, bet)
-    await message.reply(run_snow(message.from_user.id, bet, key))
-
-
-# ---------------------------- NFT: Plush Pepe и генерация в маркет ----------------------------
-NFT_POOL["rare"] += [("Candy Pepe", "🐸"), ("Mint Pepe", "🐸")]
-NFT_POOL["epic"] += [("Plush Pepe", "🐸"), ("Cosmic Pepe", "🐸"), ("Frost Pepe", "🐸")]
-NFT_POOL["legendary"] += [("Golden Pepe", "🐸"), ("Ruby Pepe", "🐸")]
-
-
-def _pool_lookup(name: str):
-    for rar, items in NFT_POOL.items():
-        for n, emoji in items:
-            if n.lower() == name.lower():
-                return rar, n, emoji
-    return None
-
-
-@dp.message(P("ген", "gen", "генерация"))
-async def cmd_gen_market(message: Message):
-    """Админ: «ген Plush Pepe 10 [цена]» — улучшенные красивые NFT сразу в маркет."""
-    if not is_admin(message.from_user.id):
-        return
-    p = message.text.split()
-    if len(p) < 3:
-        names = ", ".join(n for items in NFT_POOL.values() for n, _ in items[:3])
-        return await message.reply(box("🎨 <b>ГЕНЕРАЦИЯ В МАРКЕТ</b>", "<code>ген Plush Pepe 10</code>",
-                                       "<code>ген случайно 20 5кк</code> — цена за штуку", f"Примеры: {esc(names)}"))
-    cnt_i = next((i for i, t in enumerate(p[1:], 1) if t.isdigit()), None)
-    if cnt_i is None:
-        return await message.reply("Укажи количество числом.")
-    name = " ".join(p[1:cnt_i]).strip()
-    cnt = max(1, min(int(p[cnt_i]), 100))
-    price_tok = p[cnt_i + 1] if len(p) > cnt_i + 1 else ""
-    made = []
-    for _ in range(cnt):
-        hit = _pool_lookup(name) if name.lower() not in ("случайно", "random", "") else None
-        if hit:
-            rar, nm, emoji = hit
-        else:
-            rar = random.choices(RARITIES, weights=[10, 20, 30, 28, 12])[0]
-            nm, emoji = random.choice(NFT_POOL[rar])
-        nid = make_nft(message.from_user.id, nm, rar, emoji, "Сгенерировано администрацией", None,
-                       model=random.choices(MODELS[2:], weights=[w for _, _, w in MODELS[2:]])[0][0],
-                       background=random.choice([b[0] for b in BGS]))
-        n = q("SELECT * FROM nft_items WHERE id=?", (nid,), one=True)
-        price = parse_amount(price_tok) if price_tok else int(nft_value({**n, "level": 2}) * 1.5)
-        x("UPDATE nft_items SET for_sale=1, sale_price=?, level=2 WHERE id=?", (max(1, price), nid))
-        made.append(nid)
-    await message.reply(box("🎨 <b>ГЕНЕРАЦИЯ ГОТОВА</b>", f"Выставлено в маркет: <b>{len(made)}</b> NFT",
-                            f"ID: {made[0]}–{made[-1]}", "Игроки видят их в маркете игроков."))
-
-
-@dp.message(P("архивпоп", "apop"))
-async def cmd_archive_bulk(message: Message):
-    """Только владелец: «архивпоп Plush Pepe 20» — оптом пополнить NFT-архив."""
-    if message.from_user.id != OWNER_ID:
-        return
-    p = message.text.split()
-    cnt_i = next((i for i, t in enumerate(p[1:], 1) if t.isdigit()), None)
-    if cnt_i is None:
-        return await message.reply("<code>архивпоп Plush Pepe 20</code> или <code>архивпоп случайно 30</code>")
-    name = " ".join(p[1:cnt_i]).strip()
-    made = 0
-    for _ in range(max(1, min(int(p[cnt_i]), 500))):
-        hit = _pool_lookup(name) if name.lower() not in ("случайно", "random", "") else None
-        rar, nm, emoji = hit if hit else (lambda r: (r, *random.choice(NFT_POOL[r])))(random.choices(RARITIES, weights=[10, 20, 30, 28, 12])[0])
-        archive_add({"rarity": rar, "name": nm, "photo": emoji, "model": random.choice([m[0] for m in MODELS]),
-                     "background": random.choice([b[0] for b in BGS])}, int(RARITY_BASE.get(rar, 50_000) * random.uniform(2, 6)))
-        made += 1
-    await message.reply(f"✅ В NFT-архив добавлено: <b>{made}</b>. Всего: {archive_count()}")
-
-
-# ---------------------------- ВЫВОД NFT ИЗ АРХИВА ЗА 50к ----------------------------
-WITHDRAW_FEE = 50_000
-ARCHIVE_TG_ID = 5258134813302332906
-
-
-def _wd_tables():
-    x("CREATE TABLE IF NOT EXISTS withdrawals(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, nft_id INTEGER, created_at INTEGER, status TEXT DEFAULT 'new')")
-
-
-_init_db_prev = init_db
-
-
-def init_db():
-    _init_db_prev()
-    _wd_tables()
-
-
-def request_withdraw(uid: int, nid: int) -> str:
-    n = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (nid, uid), one=True)
-    if not n or n["for_sale"] or nft_is_infinite(n):
-        return "NFT не найден или недоступен"
-    if not spend(uid, WITHDRAW_FEE):
-        return f"Комиссия вывода {fmt(WITHDRAW_FEE)} RCOIN"
-    if x("UPDATE nft_items SET owner_id=? WHERE id=? AND owner_id=? AND for_sale=0", (-uid, nid, uid))[0] != 1:
-        add_coin(uid, WITHDRAW_FEE)
-        return "Не удалось заблокировать NFT"
-    x("INSERT INTO withdrawals(user_id,nft_id,created_at) VALUES(?,?,?)", (uid, nid, now()))
-    wid = q("SELECT id FROM withdrawals WHERE user_id=? AND nft_id=? ORDER BY id DESC LIMIT 1", (uid, nid), one=True)["id"]
-    u = get_user(uid)
-    for a in ADMIN_IDS:
-        asyncio.create_task(_dm_markup(a, box("📤 <b>ЗАЯВКА НА ВЫВОД</b>", f"#{wid} · игрок {uname(u, False)} (<code>{uid}</code>) @{esc(u['username'] or '—')}",
-                                              f"NFT: {esc(n['name'])} #{nid}", f"Архив-аккаунт: <code>{ARCHIVE_TG_ID}</code>"),
-                                       kb([btn("✅ Выдано", f"wd2:ok:{wid}"), btn("↩️ Отклонить", f"wd2:no:{wid}")])))
-    return ""
-
-
-async def _dm_markup(uid: int, text: str, markup=None):
-    try:
-        await bot.send_message(uid, text, reply_markup=markup)
-    except Exception:
-        pass
-
-
-@dp.message(P("вывод", "withdraw"))
-async def cmd_withdraw(message: Message):
-    uid = message.from_user.id
-    p = message.text.split()
-    if len(p) < 2 or not p[1].lstrip("#").isdigit():
-        return await message.reply(box("📤 <b>ВЫВОД NFT</b>", f"<code>вывод #id</code> · комиссия {fmt(WITHDRAW_FEE)} RCOIN",
-                                       "Подарок придёт в Telegram после подтверждения владельцем."))
-    err = request_withdraw(uid, int(p[1].lstrip("#")))
-    await message.reply(f"{E('lock')} {err}" if err else "📤 Заявка отправлена владельцу. Подарок придёт в Telegram.")
-
-
-@dp.callback_query(F.data.startswith("wd2:"))
-async def cb_wd2(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
-        return await ans(cb, "Только админ", True)
-    _, act, wid = cb.data.split(":")
-    w = q("SELECT * FROM withdrawals WHERE id=?", (int(wid),), one=True)
-    if not w or w["status"] != "new":
-        return await ans(cb, "Уже обработано")
-    if act == "ok":
-        x("UPDATE withdrawals SET status='done' WHERE id=?", (w["id"],))
-        x("DELETE FROM nft_items WHERE id=? AND owner_id=?", (w["nft_id"], -w["user_id"]))
-        await _dm(w["user_id"], "✅ Твой подарок выведен в Telegram!")
-    else:
-        x("UPDATE withdrawals SET status='rejected' WHERE id=?", (w["id"],))
-        x("UPDATE nft_items SET owner_id=? WHERE id=? AND owner_id=?", (w["user_id"], w["nft_id"], -w["user_id"]))
-        add_coin(w["user_id"], WITHDRAW_FEE)
-        await _dm(w["user_id"], "↩️ Вывод отклонён, NFT и комиссия возвращены.")
-    await safe_edit(cb, cb.message.html_text + ("\n\n✅ Выдано" if act == "ok" else "\n\n↩️ Отклонено"))
-    await ans(cb)
-
-
-def api_withdraw(u, body):
-    try:
-        nid = int(body.get("id", 0))
-    except (TypeError, ValueError):
-        return w_err("Неверный NFT")
-    err = request_withdraw(u["user_id"], nid)
-    return w_err(err) if err else {"ok": True, "msg": "Заявка отправлена владельцу"}
-
-
-# ---------------------------- БЫСТРЫЕ ЧЕКИ В ЧАТЕ ----------------------------
-def claim_check_uid(uid: int, cid: str):
-    """Активация чека кнопкой. Возвращает (ok, текст, сумма, владелец)."""
-    ck = q("SELECT * FROM checks WHERE check_id=? AND is_active=1", (cid,), one=True)
-    if not ck:
-        return False, "Чек не найден или уже неактивен", 0, 0
-    if ck["owner_id"] == uid:
-        return False, "Нельзя активировать свой чек", 0, 0
-    if ck["password"]:
-        return False, "Чек защищён паролем — открой его по ссылке", 0, 0
-    try:
-        x("INSERT INTO check_activations(check_id,user_id,activated_at) VALUES(?,?,?)", (cid, uid, now()))
-    except (sqlite3.IntegrityError, _PG_INTEGRITY):
-        return False, "Ты уже активировал этот чек", 0, 0
-    if not x("UPDATE checks SET activations=activations+1 WHERE check_id=? AND is_active=1 AND activations<max_activations", (cid,))[0]:
-        x("DELETE FROM check_activations WHERE check_id=? AND user_id=?", (cid, uid))
-        return False, "Чек уже использован", 0, 0
-    ck = q("SELECT * FROM checks WHERE check_id=?", (cid,), one=True)
-    if ck["activations"] >= ck["max_activations"]:
-        x("UPDATE checks SET is_active=0 WHERE check_id=?", (cid,))
-    add_coin(uid, ck["amount"])
-    return True, "OK", ck["amount"], ck["owner_id"]
-
-
-def check_chat_kb(cid: str, amount: int, left: int) -> InlineKeyboardMarkup:
-    return kb([btn(f"Забрать {fmt(amount)} · осталось {left}", f"ckc:{cid}", "check", style="success")])
-
-
-@dp.message(P("чек", "чеки"))
-async def cmd_check_quick(message: Message):
-    """«чек 1000» — чек на 1 активацию, «чек 1000 10» — на 10 активаций. Забрать можно кнопкой прямо в чате."""
-    uid = message.from_user.id
-    u = get_user(uid)
-    p = message.text.split()
-    if len(p) < 2:
-        t, k = await v_checks(uid, True)
-        return await message.reply(t, reply_markup=k)
-    amount = parse_amount(p[1], u["balance_coin"])
-    acts = int(p[2]) if len(p) > 2 and p[2].isdigit() else 1
-    if amount <= 0 or not 1 <= acts <= 100000:
-        return await message.reply(usage("<code>чек 1000</code> · <code>чек 5к 10</code> (10 активаций)\nСумма × активации списывается сразу."))
-    if amount * acts > MAX_TRANSFER:
-        return await message.reply(f"{E('lock')} Чек не может быть больше {fmt(MAX_TRANSFER)} RCOIN суммарно.")
-    if not spend(uid, amount * acts):
-        return await message.reply(f"{E('lock')} Нужно {fmt(amount * acts)} RCOIN.")
-    cid = gen_code()
-    x("INSERT INTO checks(check_id,owner_id,amount,max_activations,description,created_at) VALUES(?,?,?,?,?,?)",
-      (cid, uid, amount, acts, "Чек из чата", now()))
-    await message.reply(box(f"{E('check')} <b>ЧЕК НА {fmt(amount)} RCOIN</b>", f"От: {uname(u, False)}",
-                            f"Активаций: <b>{acts}</b> · ссылка: <code>{deeplink('check_' + cid)}</code>"),
-                        reply_markup=check_chat_kb(cid, amount, acts))
-
-
-@dp.callback_query(F.data.startswith("ckc:"))
-async def cb_check_chat(cb: CallbackQuery):
-    cid = cb.data.split(":")[1]
-    ok, msg, amount, owner = claim_check_uid(cb.from_user.id, cid)
-    if not ok:
-        return await ans(cb, msg, True)
-    ck = q("SELECT * FROM checks WHERE check_id=?", (cid,), one=True)
-    left = ck["max_activations"] - ck["activations"]
-    await ans(cb, f"+{fmt(amount)} RCOIN!", True)
-    try:
-        if left > 0:
-            await cb.message.edit_reply_markup(reply_markup=check_chat_kb(cid, amount, left))
-        else:
-            await cb.message.edit_text(cb.message.html_text + "\n\n✅ <b>Чек полностью забран</b>")
-    except Exception:
-        pass
-    if owner:
-        await _dm(owner, f"{E('check')} Чек <code>{cid}</code> активирован ({ck['activations']}/{ck['max_activations']}) — {uname(get_user(cb.from_user.id), False)}")
-
-
-# ---------------------------- ПРИВАТНАЯ АРЕНА ПО ПРИГЛАШЕНИЮ (веб) ----------------------------
-WEB_ARENAS = {"": AR}      # "" — общая арена, остальные — приватные комнаты по коду
-PRIV_META: Dict[str, dict] = {}
-PRIV_MAX_PLAYERS = 10
-
-
-def _new_room_state() -> dict:
-    return dict(phase="idle", players={}, t_cd=0.0, t_roll=0.0, t_done=0.0, winner=None, created=time.time())
-
-
-def _ar_save():
-    try:
-        data = {c: {str(k): int(v.get("bet", 0) or 0) for k, v in room["players"].items()} for c, room in WEB_ARENAS.items()}
-        kv_set("arena:web", json.dumps(data))
-    except Exception:
-        log.debug("arena save failed", exc_info=True)
-
-
-def ar_restore():
-    """После перезапуска возвращаем ставки, которые не успели разыграть (общая и приватные арены)."""
-    raw = kv_get("arena:web")
-    if not raw or raw in ("{}", "null"):
-        return
-    try:
-        data = json.loads(raw)
-        flat = {"": data} if data and all(not isinstance(v, dict) for v in data.values()) else data
-        refunded = 0
-        for _code, bets in (flat or {}).items():
-            for uid, bet in (bets or {}).items():
-                bet = int(bet or 0)
-                if bet > 0:
-                    add_coin(int(uid), bet)
-                    refunded += bet
-        if refunded:
-            log.warning("Арена: возвращены ставки после перезапуска — %s RCOIN", refunded)
-    except Exception:
-        log.exception("ar_restore")
-    kv_set("arena:web", "{}")
-
-
-def _with_room(fn):
-    def wrapper(u, body):
-        global AR
-        main = WEB_ARENAS[""]
-        code = str(body.get("room") or "").strip().upper()
-        if code:
-            room = WEB_ARENAS.get(code)
-            if room is None:
-                return w_err("Комната не найдена или уже закрыта")
-            AR = room
-        try:
-            res = fn(u, body)
-            if code and isinstance(res, dict) and res.get("ok") and isinstance(res.get("state"), dict):
-                res["state"]["room"] = code
-                if fn.__name__ in ("a_arena_join",):
-                    PRIV_META.setdefault(code, {})["used"] = True
-            return res
-        finally:
-            AR = main
-    wrapper.__name__ = fn.__name__
-    return wrapper
-
-
-a_arena = _with_room(a_arena)
-a_arena_join = _with_room(a_arena_join)
-a_arena_add = _with_room(a_arena_add)
-a_arena_leave = _with_room(a_arena_leave)
-
-
-def a_parena_create(u, body):
-    if len([m for m in PRIV_META.values() if m.get("owner") == u["user_id"]]) >= 3:
-        return w_err("У тебя уже есть 3 открытые комнаты")
-    code = gen_code(5, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
-    while code in WEB_ARENAS:
-        code = gen_code(5, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
-    WEB_ARENAS[code] = _new_room_state()
-    PRIV_META[code] = {"owner": u["user_id"], "created": time.time(), "used": False}
-    return {"ok": True, "code": code, "invite": deeplink("parena_" + code)}
-
-
-async def arena_loop():
-    global AR
-    while True:
-        try:
-            main = WEB_ARENAS[""]
-            for code, room in list(WEB_ARENAS.items()):
-                AR = room
-                try:
-                    res = ar_tick()
-                finally:
-                    AR = main
-                if res:
-                    winner, prize = res
-                    if prize:
-                        await _dm(winner, f"{E('win')} <b>Арена завершена!</b> Ты забрал <b>{fmt(prize)}</b> RCOIN.")
-                    else:
-                        await _dm(winner, f"{E('win')} <b>Арена завершена!</b> Ты получил <b>25 XP</b> за победу.")
-                if code:
-                    meta = PRIV_META.get(code, {})
-                    stale = time.time() - meta.get("created", 0) > 1800 and not room["players"]
-                    if (room["phase"] == "idle" and meta.get("used")) or stale:
-                        WEB_ARENAS.pop(code, None)
-                        PRIV_META.pop(code, None)
-        except Exception:
-            log.exception("arena_loop")
-        await asyncio.sleep(0.5)
-
-
-def _arena_invite_view(message_text_code: str):
-    return box("🔐 <b>ПРИВАТНАЯ АРЕНА</b>", f"Код комнаты: <code>{message_text_code}</code>",
-               "Нажми кнопку — арена откроется сразу в этой комнате.")
-
-
-async def handle_parena_start(message: Message, code: str):
-    code = re.sub(r"[^A-Za-z0-9]", "", code).upper()[:8]
-    if code not in WEB_ARENAS or not code:
-        return await message.reply(f"{E('lock')} Комната не найдена или уже закрыта.")
-    rows = []
-    if WEBAPP_URL:
-        rows.append([btn("Войти в арену", web=f"{WEBAPP_URL}?room={code}", style="success")])
-    await message.reply(_arena_invite_view(code), reply_markup=kb(*rows))
-
-
-# ---------------------------- ПЕРЕОФОРМЛЕНИЕ КОМНАТ ----------------------------
-def room_kb() -> InlineKeyboardMarkup:
-    rows = [[btn("Создать комнату", "room:new", "games")], [btn("Войти по коду", "room:join", "door")]]
-    if WEBAPP_URL:
-        rows.append([btn("Приватная арена (веб)", web=f"{WEBAPP_URL}?tab=arena", style="primary")])
-    rows.append([btn("Назад", "menu:main", "door")])
-    return kb(*rows)
 
 
 if __name__ == "__main__":
