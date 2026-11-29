@@ -4154,6 +4154,33 @@ BGS = [("Чёрный бархат", 1.0, 30), ("Обсидиан", 1.2, 25), ("
        ("Сакура", 2.0, 8), ("Платина", 3.2, 5), ("Кровь", 2.6, 6), ("Золотой", 3.4, 5)]
 PREMIUM_BGS = ["Рубиновый", "Чёрное золото", "Аврора", "Космос", "Неон",
                "Изумруд", "Сакура", "Платина", "Кровь", "Золотой"]
+
+# 96 моделей Redo из набора стикеров. Файлы: assets/models/redu_001.png ... redu_096.png
+REDU_MODEL_DIR = Path(__file__).with_name("assets") / "models"
+REDU_MODEL_NAMES = [f"Модель {i:02d}" for i in range(1, 97)]
+MODELS += [(name, 1.0 + (i % 5) * 0.2, 4) for i, name in enumerate(REDU_MODEL_NAMES, 1)]
+REDU_EMOJI_IDS = [
+    "5357484338936067193", "5357489638925708967", "5354984642199989478",
+    "5357591130866378484", "5357037743941658495", "5357424965308165495",
+    "5357422216529094360", "5357348154113041802", "5357185507996514670",
+    "5357117260966177004", "5355193386200508339", "5357449231873389897",
+    "5357304113518389852", "5357147613500061768", "5355135163623845977",
+    "5354972581931822192", "5357066988373978215", "5354834614697370508",
+]
+
+
+def _model_no(model: str) -> int:
+    m = re.search(r"(\d{1,3})", str(model or ""))
+    return int(m.group(1)) if m else 0
+
+
+def model_badge(model: str) -> str:
+    """Название модели с её кастомным эмодзи, если он есть."""
+    name = str(model or "Стандартный")
+    no = _model_no(name)
+    if PREMIUM_EMOJI and 1 <= no <= len(REDU_EMOJI_IDS):
+        return f'<tg-emoji emoji-id="{REDU_EMOJI_IDS[no - 1]}">🎭</tg-emoji> {esc(name)}'
+    return f"🎭 {esc(name)}"
 BG_ALIASES = {"Обычный": "Чёрный бархат", "Морозный": "Обсидиан", "Праздничный": "Дым",
               "Звёздный": "Нуар", "Северное сияние": "Оникс", "Галактика": "Полночь"}
 
@@ -4230,7 +4257,7 @@ def case_open(uid: int, key: str) -> dict:
     if not spend(uid, c["price"]):
         return {"ok": False, "err": f"Нужно {fmt(c['price'])} RCOIN"}
     name = random.choice(c["names"])
-    model = random.choices(MODELS, weights=[w for _, _, w in MODELS])[0][0]
+    model = random.choice(REDU_MODEL_NAMES)
     bg = random.choices(BGS, weights=[w for _, _, w in BGS])[0][0]
     nid = make_nft(uid, name, "common", "blank", f"Из кейса «{c['name']}». Арт откроется после улучшения.",
                    c["price"] * 2, model=model, background=bg)
@@ -4277,7 +4304,7 @@ def make_nft(owner: int, name: str, rarity: str, photo: str = None, desc: str = 
     if photo is None:
         photo = next((e for n, e in nft_pool(rarity) if n == name), random.choice(PHOTOS))
     price = price or RARITY_BASE.get(rarity, 50_000)
-    model = model or random.choices(MODELS, weights=[w for _, _, w in MODELS])[0][0]
+    model = model or random.choice(REDU_MODEL_NAMES)
     background = background or random.choices(BGS, weights=[w for _, _, w in BGS])[0][0]
     if nft_id and int(nft_id) > 0:
         nft_id = int(nft_id)
@@ -4451,7 +4478,7 @@ def nft_card(n: dict) -> str:
             f"💎 <b>Цена:</b> {price} RCOIN\n"
             f"⚜ <b>Владелец:</b> {nft_owner_line(n)}\n"
             f"📈 <b>Статус:</b> {lane}" + (f" · {' · '.join(pins)}" if pins else "") + "\n"
-            f"🎭 <b>Модель:</b> {esc(n.get('model') or '—')} · <b>Фон:</b> {esc(bg_label(n.get('background')))}\n"
+            f"🎭 <b>Модель:</b> {model_badge(n.get('model') or 'Стандартный')} · <b>Фон:</b> {esc(bg_label(n.get('background')))}\n"
             f"📊 <b>Уровень:</b> {int(n.get('level') or 1)}/10")
     return box(head, f"{rar_ico} <b>Редкость: {rar_name}</b>")
 
@@ -4482,10 +4509,8 @@ def nft_upgrade(uid: int, nid: int) -> Tuple[bool, str, Optional[dict]]:
     level += 1
     old_model = str(n.get("model") or "Стандартный")
     old_bg = bg_label(n.get("background") or "")
-    pool = [(m, w) for m, _, w in MODELS if m != old_model]
-    if not pool:
-        pool = [(m, w) for m, _, w in MODELS]
-    model = random.choices([m for m, _ in pool], weights=[w for _, w in pool])[0]
+    pool = [m for m in REDU_MODEL_NAMES if m != old_model] or list(REDU_MODEL_NAMES)
+    model = random.choice(pool)
     bg_pool = [b for b in PREMIUM_BGS if b != old_bg] or PREMIUM_BGS
     background = random.choice(bg_pool)
     art_no = int(n.get("art_no") or n["id"]) + 1
@@ -4497,7 +4522,7 @@ def nft_upgrade(uid: int, nid: int) -> Tuple[bool, str, Optional[dict]]:
       (level, rarity, val, model, background, art_no, art_seed, n["id"], uid))
     make_nft_image(n["id"])
     n2 = q("SELECT * FROM nft_items WHERE id=?", (n["id"],), one=True)
-    return True, f"Модель «{model}» · фон «{background}» · № {art_no:04d}", n2
+    return True, f"Новая модель: {model} · фон: {background} · № {art_no:04d}", n2
 
 
 def inv_get(uid: int) -> List[dict]:
@@ -5861,8 +5886,8 @@ ADMIN_ACTIONS = {
     "treasury": ("🏦 Доступ к казне (вкл/выкл)", True, []),
     "info": ("ℹ️ Инфо об игроке", True, []),
     "history": ("📜 История игр игрока", True, []),
-    "nft_create": ("🎨 Создать NFT игроку", True, ["Название NFT", "Редкость: none / rare / epic", "Оценка в RCOIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Стандартный/Зимний/Снежный/Золотой/Неоновый/Призрачный/Космический или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото: пришли фото или «-» — рисовать кодом"]),
-    "nft_self": ("🎨 Создать NFT себе", False, ["Название NFT", "Редкость: none / rare / epic", "Оценка в RCOIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Стандартный/Зимний/Снежный/Золотой/Неоновый/Призрачный/Космический или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото: пришли фото или «-» — рисовать кодом"]),
+    "nft_create": ("🎨 Создать NFT игроку", True, ["Название NFT", "Редкость: none / rare / epic", "Оценка в RCOIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Модель 01–96 или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото: пришли фото или «-» — рисовать кодом"]),
+    "nft_self": ("🎨 Создать NFT себе", False, ["Название NFT", "Редкость: none / rare / epic", "Оценка в RCOIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Модель 01–96 или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото: пришли фото или «-» — рисовать кодом"]),
     "gift_give": ("💌 Выдать подарок-бокс игроку", True, ["Редкость: none / rare / epic / random"]),
     "gift_gen": ("🎁 Сгенерировать подарок (код)", False, ["Редкость: none / rare / epic / random"]),
     "mailing": ("📨 Рассылка", False, ["Текст рассылки (HTML разрешён)"]),
@@ -8496,7 +8521,7 @@ function openAdminCreate(){
     +'<label>Личный номер (0 — выдаст автоматически)</label><input id="acNum" type="number" min="0" value="0" inputmode="numeric">'
     +'<label>Номер на бирке (0 — как ID)</label><input id="acArtNo" type="number" min="0" value="0" inputmode="numeric">'
     +'<label>Редкость</label><select id="acRar"><option value="none">Без редкости (откроется после улучшения)</option><option value="rare">Редкий</option><option value="epic">Эпический</option></select>'
-    +'<label>Модель</label><select id="acModel"><option value="">Случайная</option><option>Стандартный</option><option>Зимний</option><option>Снежный</option><option>Золотой</option><option>Неоновый</option><option>Призрачный</option><option>Космический</option><option>Рубиновый</option><option>Теневой</option><option>Кибер</option><option>Аврора</option><option>Сакура</option><option>Платиновый</option><option>Изумрудный</option><option>Огненный</option></select>'
+    +'<label>Модель</label><input id="acModel" type="text" placeholder="Модель 01–96 (пусто — случайная)">'
     +'<label>Фон</label><select id="acBg"><option value="">Случайный</option><option>Чёрный бархат</option><option>Обсидиан</option><option>Дым</option><option>Нуар</option><option>Оникс</option><option>Полночь</option><option>Рубиновый</option><option>Чёрное золото</option><option>Аврора</option><option>Космос</option><option>Неон</option><option>Изумруд</option><option>Сакура</option><option>Платина</option><option>Кровь</option><option>Золотой</option></select>'
     +'<label>Своё фото (необязательно)</label><input id="acFile" type="file" accept="image/*">'
     +'<button class="btn" style="margin-top:12px" onclick="adminCreate()">Создать</button>'
@@ -10851,13 +10876,12 @@ def upg_coin_nft(uid: int, bet: int, mult: float, rarity: str = "") -> dict:
     if not roll["win"]:
         return {"ok": True, "win": False, **roll, "mult": mult, "pool": upg_pool()}
     name, photo = random.choice(NFT_POOL[rarity])
-    nid = make_nft(uid, name, rarity, photo, "Апгрейдер за RCOIN")
+    model = random.choice(REDU_MODEL_NAMES)
+    bg = random.choice(PREMIUM_BGS)
+    nid = make_nft(uid, name, rarity, photo, "Апгрейдер за RCOIN",
+                   model=model, background=bg)
     level = 1 if rarity == "common" else 2
     x("UPDATE nft_items SET level=? WHERE id=?", (level, int(nid)))
-    make_nft_image(int(nid))
-    model = random.choice([m[0] for m in MODELS])
-    bg = random.choice([p[0] for p in FINAL_PALETTES])
-    x("UPDATE nft_items SET model=?, background=? WHERE id=?", (model, bg, int(nid)))
     make_nft_image(int(nid))
     n = q("SELECT * FROM nft_items WHERE id=?", (int(nid),), one=True)
     return {"ok": True, "win": True, **roll, "mult": mult, "item": nft_public(n), "rarity": rarity}
@@ -13192,11 +13216,42 @@ def redu_card_png(level: int = 1) -> bytes:
 
 
 # ===================== REDO ART V2: модель, фон, узор, бирка =====================
-REDU_ART_VERSION = 1
+REDU_ART_VERSION = 4
 _REDU_CUT: Optional[Image.Image] = None
 _REDU_LOGO: Optional[Image.Image] = None
 _REDU_FONTS: Dict[Tuple[bool, int], Any] = {}
 _REDU_ART_MEM: Dict[str, bytes] = {}
+_REDU_STICKERS: Dict[int, Image.Image] = {}
+
+
+def _redu_fit_height(im: Image.Image, target: int) -> Image.Image:
+    if im.height == target:
+        return im
+    w = max(1, int(im.width * target / max(1, im.height)))
+    return im.resize((w, target), Image.LANCZOS)
+
+
+def _redu_model_sticker(model: str) -> Optional[Image.Image]:
+    """PNG модели из assets/models/redu_001.png … redu_096.png."""
+    m = re.fullmatch(r"Модель\s+(\d{1,3})", str(model or "").strip(), re.I)
+    if not m:
+        return None
+    no = int(m.group(1))
+    if not 1 <= no <= 96:
+        return None
+    hit = _REDU_STICKERS.get(no)
+    if hit is not None:
+        return hit
+    path = REDU_MODEL_DIR / f"redu_{no:03d}.png"
+    if not path.is_file():
+        return None
+    try:
+        im = Image.open(path).convert("RGBA")
+    except Exception:
+        log.exception("redu model %s", no)
+        return None
+    _REDU_STICKERS[no] = im
+    return im
 
 REDU_PALETTES = {
     "Чёрный бархат": ((8, 8, 12), (22, 16, 30), (180, 160, 255)),
@@ -13289,7 +13344,7 @@ def _redu_logo() -> Image.Image:
         return _REDU_LOGO
     src = Image.open(REDU_PATH).convert("RGBA")
     sw, sh = src.size
-    src = src.crop((int(sw * 0.005), int(sh * 0.029), int(sw * 0.300), int(sh * 0.460)))
+    src = src.crop((int(sw * 0.012), int(sh * 0.029), int(sw * 0.315), int(sh * 0.460)))
     w, h = src.size
     px = src.load()
     seen = bytearray(w * h)
@@ -13486,10 +13541,15 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
         _REDU_ART_MEM[key] = data
         return data
 
-    char = _redu_cutout().copy()
+    sticker = _redu_model_sticker(model)
+    char = (sticker.copy() if sticker is not None else _redu_cutout().copy())
     if cutout:
-        char.thumbnail((520, 520), Image.LANCZOS)
-        char = _redu_accessory(char, model, seed)
+        if sticker is not None:
+            char = _redu_fit_height(char, 360)
+            char = char.filter(ImageFilter.UnsharpMask(1.0, 70, 2))
+        else:
+            char = _redu_fit_height(char, 500)
+            char = _redu_accessory(char, model, seed)
         pad = 18
         im = Image.new("RGBA", (char.width + pad * 2, char.height + pad * 2), (0, 0, 0, 0))
         im.alpha_composite(char, (pad, pad))
@@ -13506,13 +13566,19 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
         logo = _redu_logo().copy()
         logo.thumbnail((250, 180), Image.LANCZOS)
         im.alpha_composite(logo, (42, 30))
-        char.thumbnail((600, 500), Image.LANCZOS)
-        char = _redu_accessory(char, model, seed)
+        if sticker is not None:
+            char = _redu_fit_height(char, 380)
+            char = char.filter(ImageFilter.UnsharpMask(1.0, 70, 2))
+        else:
+            char = _redu_fit_height(char, 460)
+            char = _redu_accessory(char, model, seed)
         sh = Image.new("RGBA", (W, 170), (0, 0, 0, 0))
         ImageDraw.Draw(sh).ellipse((W * 0.18, 20, W * 0.7, 140), fill=(0, 0, 0, 120))
         sh = sh.filter(ImageFilter.GaussianBlur(18))
         im.alpha_composite(sh, (0, H - 150))
-        im.alpha_composite(char, ((W - char.width) // 2, int(H * 0.88) - char.height))
+        dx = -70 if sticker is not None else 0
+        bottom = int(H * 0.94) if sticker is not None else int(H * 0.90)
+        im.alpha_composite(char, ((W - char.width) // 2 + dx, bottom - char.height))
         d = ImageDraw.Draw(im, "RGBA")
         d.rounded_rectangle((W - 286, 38, W - 42, 88), 25, fill=(0, 0, 0, 90),
                             outline=accent + (120,), width=2)
@@ -15534,8 +15600,8 @@ def upg_chance(n: dict, bet: int = 0, extra: int = 0) -> int:
 
 
 def make_redo_nft(uid: int, rarity: str = "epic", desc: str = "Выиграно в апгрейдере") -> int:
-    """Новый Redo с дорогим фоном и уникальной моделью."""
-    model = random.choices(MODELS, weights=[w for _, _, w in MODELS])[0][0]
+    """Новый Redo с дорогим фоном и одной из 96 моделей."""
+    model = random.choice(REDU_MODEL_NAMES)
     bg = random.choice(PREMIUM_BGS)
     nid = make_nft(uid, "Redo", rarity, "🔷", desc, model=model, background=bg)
     x("UPDATE nft_items SET art_no=?, art_seed=? WHERE id=?",
