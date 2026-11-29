@@ -12,6 +12,7 @@ import base64
 import hashlib
 import hmac
 import json
+from html import escape  # V11: без него svg_nft_art падал с NameError
 import logging
 import math
 import os
@@ -3881,6 +3882,10 @@ async def on_paid(message: Message):
             await message.reply(box("🖥 <b>СЕРВЕР КУПЛЕН</b>", f"«{sv[1]}» на 30 дней",
                                     f"Доход: {fmt(sv[3])} RCOIN/сутки", "Забери добычу в разделе «Майнинг»"))
         return
+    if payload.startswith("card:"):
+        card_grant(uid)
+        await message.reply(box("КАРТА БАЛАНСА", "Карта куплена — открой профиль веб-приложения."))
+        return
     coins = sp.total_amount * DONATE_RATE
     over = add_coin(uid, coins)
     note = f"\n🏛 Сверх лимита в Архив: {fmt(over)}" if over else ""
@@ -4760,7 +4765,7 @@ async def v_market(uid: int, private: bool):  # MARKET_REDO_ONLY
 reg_view("market", "маркет", "market")
 
 
-@dp.callback_query(F.data.startswith("mk:"))
+@dp.callback_query(F.data.startswith("mk:") & ~F.data.startswith("mk:redo"))
 async def cb_market(cb: CallbackQuery, state: FSMContext):
     parts = cb.data.split(":")
     uid = cb.from_user.id
@@ -6378,7 +6383,11 @@ async def cmd_grant(message: Message, command: CommandObject):
     t = find_user((command.args or "").strip())
     if not t:
         return await message.reply("Использование: /grantadmin ID|@ник")
-    update_user(t["user_id"], is_admin_rank=1, rank_title="ADMIN")
+    cur_rank = t["rank_title"] or "Новичок"
+    upd_rank = {"is_admin_rank": 1}
+    if cur_rank in ("Новичок", "ADMIN"):
+        upd_rank["rank_title"] = "ADMIN"
+    update_user(t["user_id"], **upd_rank)
     await message.reply(f"✅ {uname(t, False)} теперь админ. Снять: /revokeadmin ID")
 
 
@@ -6389,7 +6398,10 @@ async def cmd_revoke(message: Message, command: CommandObject):
     t = find_user((command.args or "").strip())
     if not t or t["user_id"] == OWNER_ID:
         return await message.reply("Использование: /revokeadmin ID|@ник")
-    update_user(t["user_id"], is_admin_rank=0, rank_title="Новичок")
+    rev = {"is_admin_rank": 0}
+    if (t["rank_title"] or "") == "ADMIN":
+        rev["rank_title"] = "Новичок"
+    update_user(t["user_id"], **rev)
     await message.reply("✅ Права сняты.")
 
 
@@ -7448,6 +7460,77 @@ body:after{opacity:.35}
 .ny-sky i{position:absolute;top:-10px;border-radius:50%;background:#fff;opacity:.75;animation:nyFall linear infinite}
 @keyframes nyFall{to{transform:translateY(340px) rotate(180deg);opacity:.15}}
 @media (prefers-reduced-motion: reduce){#nyGifts,.ny-sky i{animation:none}}
+
+/* ---- WEB_V9: вкладки в одну строку ---- */
+.nav{display:flex;flex-wrap:nowrap;gap:2px;width:min(620px,calc(100% - 10px));padding:5px;border-radius:24px}
+.nav button{flex:1 1 0;min-width:0;padding:7px 0;font-size:7.6px;gap:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nav button svg{width:18px;height:18px}
+/* ---- WEB_V9: страница прокручивается до конца ---- */
+html,body{height:auto;min-height:100%}
+body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
+/* ---- WEB_V9: экраны игр ---- */
+.wg-grid{display:grid;gap:8px;margin-top:12px}
+.wg-grid.g2{grid-template-columns:1fr 1fr}
+.wg-grid.g3{grid-template-columns:repeat(3,1fr)}
+.wg-btn{padding:15px 10px;border-radius:16px;border:1px solid var(--stroke2);background:rgba(255,255,255,.06);
+  color:var(--t1);font:800 14px/1 inherit;cursor:pointer;transition:.15s}
+.wg-btn:active{transform:scale(.97)}
+.wg-mines{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:12px}
+.wg-cell{aspect-ratio:1;border-radius:12px;border:1px solid var(--stroke2);background:rgba(255,255,255,.05);cursor:pointer}
+.wg-cell.ok{background:linear-gradient(150deg,#2fd37f,#12694a);border-color:transparent}
+.wg-cell.boom{background:linear-gradient(150deg,#ff5470,#7a1230);border-color:transparent}
+.wg-res{margin-top:12px;font:800 14px/1.4 inherit;text-align:center;min-height:20px}
+.wg-res .win{color:#54e0a4}
+.wg-res .lose{color:#ff7a8f}
+.wg-row{display:flex;gap:8px;margin-top:10px}
+
+/* ---- V10: стрелка на круге апгрейдера ---- */
+#coinDial{width:min(72vw,268px);margin:4px auto 10px}
+#coinDial .ndl{transition:transform 1.9s cubic-bezier(.14,.86,.22,1)}
+#coinDial .ndl.fast{transition-duration:.75s}
+#coinDial .core{inset:31%}
+#coinDial .core .pct{font-size:clamp(18px,6vw,26px)}
+
+/* ---- V11: карта баланса и мини-игры ---- */
+.bcard{position:relative;margin-top:10px;border-radius:22px;aspect-ratio:1.62;overflow:hidden;
+  background:linear-gradient(150deg,color-mix(in srgb,var(--cc) 86%,#fff 8%),color-mix(in srgb,var(--cc) 58%,#000 36%));
+  box-shadow:0 18px 44px color-mix(in srgb,var(--cc) 32%,transparent),inset 0 1px 0 rgba(255,255,255,.45);
+  touch-action:none;user-select:none}
+.bcTop{position:absolute;left:16px;top:14px;display:flex;align-items:center;gap:7px;color:#fff}
+.bcTop b{font-size:22px;font-weight:900;letter-spacing:-.5px}
+.bcTop span{font-size:10px;font-weight:800;opacity:.75}
+.bcName{position:absolute;left:16px;bottom:14px;color:#fff;font:800 13px/1 inherit;letter-spacing:.06em}
+.bcChip{position:absolute;right:16px;top:14px;width:36px;height:27px;border-radius:7px;
+  background:linear-gradient(140deg,#f7f9ff,#c2cde3);box-shadow:inset 0 0 0 1px rgba(0,0,0,.16)}
+.cardNft{position:absolute;width:26%;aspect-ratio:1;border-radius:12px;object-fit:cover;
+  box-shadow:0 6px 18px rgba(0,0,0,.45);cursor:grab;touch-action:none}
+.bcColors{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+.bcDot{width:26px;height:26px;border-radius:50%;border:2px solid rgba(255,255,255,.35);cursor:pointer}
+.cardHead{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.mg-log{max-height:118px;overflow:auto;font-size:11.5px;line-height:1.55;opacity:.85;margin:8px 0;
+  padding:8px 10px;border-radius:12px;background:rgba(0,0,0,.28)}
+.mg-row{padding:12px;border-radius:14px;background:rgba(255,255,255,.06);text-align:center;font-weight:800}
+.mg-row.you{background:linear-gradient(150deg,rgba(124,92,255,.5),rgba(76,224,164,.28))}
+
+/* ---- V12: маркет, анимация карты ---- */
+.mkCard{display:flex;gap:12px;align-items:center;padding:14px;border-radius:20px;
+  background:linear-gradient(150deg,rgba(124,92,255,.28),rgba(255,84,112,.16));border:1px solid var(--stroke2)}
+.mkArt{width:74px;height:74px;border-radius:18px;display:grid;place-items:center;color:#fff;
+  background:radial-gradient(circle at 40% 30%,#7c5cff,#2a1150 70%);box-shadow:0 12px 26px rgba(124,92,255,.45)}
+.mkArt svg{width:34px;height:34px}
+.mkInfo{flex:1;min-width:0}
+.mkPrice{margin-top:4px;font:900 16px/1.2 inherit;color:#fff}
+@keyframes cardFloat{0%,100%{transform:translateY(0) rotate(-.5deg)}50%{transform:translateY(-7px) rotate(.4deg)}}
+@keyframes cardShine{0%,68%{transform:translateX(-80%)}100%{transform:translateX(80%)}}
+.bcard{animation:cardFloat 6s ease-in-out infinite}
+.bcard:after{content:"";position:absolute;inset:-45%;pointer-events:none;
+  background:linear-gradient(115deg,transparent 42%,rgba(255,255,255,.42) 50%,transparent 58%);
+  animation:cardShine 5.5s ease-in-out infinite}
+.bcNum{position:absolute;right:16px;bottom:14px;color:rgba(255,255,255,.9);font:800 11px/1 inherit;
+  letter-spacing:.16em;text-shadow:0 1px 8px rgba(0,0,0,.4)}
+.cardNft{mix-blend-mode:screen}
+.bcDot.lock{opacity:.45;position:relative}
+.bcDot.lock:after{content:"";position:absolute;inset:7px;border-radius:50%;background:rgba(0,0,0,.55)}
 </style>
 </head>
 <body>
@@ -7503,6 +7586,7 @@ body:after{opacity:.35}
   <div class="ticker glass" id="tickerBar"><div class="ticker-track" id="tickerTrack"></div></div>
 
   <section id="home" class="page active">
+    <div id="cardHome" style="margin-bottom:10px"></div>
     <div class="glass hi hero">
       <div class="lbl">Баланс</div>
       <div class="amt"><b id="heroBal">—</b><span>RCOIN</span></div>
@@ -7529,9 +7613,11 @@ body:after{opacity:.35}
 
   <section id="cases" class="page">
     <div class="glass pad">
-      <div class="h"><h2>Кейсы</h2><span class="chip" id="caseCount">0</span></div>
-      <p class="sub" style="margin-bottom:11px">В каждом — модель с номером. Фон и редкость открываются после улучшения.</p>
-      <div class="cases" id="caseGrid"><div class="empty">Загрузка…</div></div>
+      <div class="upg-head" style="margin-bottom:10px">
+        <div><h2 class="upg-title">Маркет</h2><div class="upg-sub">Единственный лот · коллекция 500</div></div>
+        <span class="chip a">REDO</span>
+      </div>
+      <div id="mkBox"><div class="sub">Загрузка лота…</div></div>
     </div>
   </section>
 
@@ -7615,6 +7701,10 @@ body:after{opacity:.35}
         <button class="mode" id="modeCoinCoin" onclick="eMode('coincoin',event)"><svg class="i sm"><use href="#i-coin"/></svg>RCOIN → RCOIN</button>
       </div>
       <div id="coinRows" style="display:none;margin:10px 0">
+        <div class="dial" id="coinDial">
+          <svg class="base" id="coinDialSvg" viewBox="0 0 200 200"></svg>
+          <div class="core"><div class="pct" id="coinDialPct">×2</div><small id="coinDialChance">42%</small></div>
+        </div>
         <div class="rowz">
           <button class="btn" onclick="eCoinSpin(1.5)">×1.5 · 55%</button>
           <button class="btn" onclick="eCoinSpin(2)">×2 · 42%</button>
@@ -7756,6 +7846,7 @@ body:after{opacity:.35}
     </div>
   </section>
 <section id="profile" class="page">
+    <div class="glass pad" id="cardWrap" style="margin-bottom:12px"><div class="sub">Карта баланса…</div></div>
     <div class="glass hi pad">
       <div style="display:flex;gap:12px;align-items:center">
         <div class="ava" id="pAva" style="width:60px;height:60px;border-radius:19px;font-size:21px">?</div>
@@ -7801,7 +7892,7 @@ body:after{opacity:.35}
 
 <nav class="nav">
   <button class="on" data-page="home" onclick="go('home')"><svg class="i"><use href="#i-home"/></svg>Главная</button>
-  <button data-page="cases" onclick="go('cases')"><svg class="i"><use href="#i-gift"/></svg>Кейсы</button>
+  <button data-page="cases" onclick="go('cases')"><svg class="i"><use href="#i-gift"/></svg>Маркет</button>
   <button data-page="nft" onclick="go('nft')"><svg class="i"><use href="#i-cards"/></svg>NFT</button>
   <button data-page="upgrade" onclick="go('upgrade')"><svg class="i"><use href="#i-swap"/></svg>Апгрейд</button>
   <button data-page="mining" onclick="go('mining')"><svg class="i"><use href="#i-mine"/></svg>Майнинг</button>
@@ -7865,16 +7956,306 @@ function go(p){
   Array.prototype.forEach.call(document.querySelectorAll('.page'), function(e){ e.classList.toggle('active', e.id===p); });
   Array.prototype.forEach.call(document.querySelectorAll('.nav button'), function(e){ e.classList.toggle('on', e.dataset.page===p); });
   window.scrollTo({top:0,behavior:'smooth'});
-  if(p==='cases') loadCases();
+  if(p==='cases') marketLoad();
   if(p==='nft') loadNfts();
   if(p==='mining') loadMining(); else stopMining();
   if(p==='upgrade'){ if(!NFTS.length) loadNfts(); loadArchive(); }
   if(p==='arena') arenaStart();
+  if(p==='games') renderGames();
+  if(p==='profile') cardLoad();
+}
+var MK=null;
+function marketLoad(){
+  var box=document.getElementById('mkBox'); if(!box) return;
+  api('market_web', {}).then(function(j){
+    if(!j.ok){ box.innerHTML='<p class="sub">Маркет недоступен</p>'; return; }
+    MK=j;
+    box.innerHTML='<div class="mkCard"><div class="mkArt"><svg><use href="#i-cards"/></svg></div>'
+      +'<div class="mkInfo"><b>Redo</b><div class="sub">Свой номер, фон и модель</div>'
+      +'<div class="mkPrice">'+fmt(j.price)+' RCOIN</div></div></div>'
+      +'<div class="rowz"><button class="btn" onclick="marketBuy()">Купить Redo</button></div>'
+      +'<p class="tiny">Осталось '+j.left+' из '+j.total+' · у тебя '+j.mine+'</p>';
+  });
+}
+function marketBuy(){
+  api('market_redo', {}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    confetti(40); toast('Redo твой'); marketLoad(); loadNfts();
+  });
+}
+function cardNum(uid){
+  var n=100000+((uid||1)*7919)%900000;
+  return String(n).replace(/(\d{4})(\d{2})(\d{2})/, '$1 $2 $3');
+}
+function cardNumAnim(el, uid){
+  if(!el) return;
+  var target=100000+((uid||1)*7919)%900000, t0=performance.now();
+  function step(t){
+    var k=Math.min(1,(t-t0)/1100), v=Math.round(target*k);
+    el.textContent=String(v).padStart(6,'0').replace(/(\d{4})(\d{2})/, '$1 $2');
+    if(k<1) requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+}
+function cardBuyColor(c){
+  api('card_color', {color:c}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    CARD=j.card; if(CARD && !CARD.colors){ CARD.colors=[]; }
+    cardLoad(); toast('Цвет открыт');
+  });
+}
+var CARD=null;
+function cardLoad(){
+  api('card_state', {}).then(function(j){
+    if(!j || !j.ok){
+      CARD={owned:false, price_coins:1500000000, price_stars:150, colors:[], all_colors:[],
+           color_prices:{}, nfts:[], err:(j&&j.err)||''};
+      cardRender(); return;
+    }
+    CARD=j; cardRender();
+  });
+}
+function cardBuy(){
+  api('card_buy', {}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    confetti(50); cardLoad();
+  });
+}
+function cardColor(c){ if(!CARD) return; CARD.color=c; cardRender(); cardSave(); }
+function cardSave(){
+  if(!CARD || !CARD.owned) return;
+  api('card_save', {color:CARD.color, nfts:(CARD.nfts||[]).map(function(n){ return {id:n.id, x:n.x, y:n.y}; })})
+    .then(function(j){ if(!j.ok) toast(j.err||'Не сохранилось'); });
+}
+function cardRender(){
+  var box=document.getElementById('cardWrap'); if(!box) return;
+  if(!CARD){ box.innerHTML='<div class="sub">Загрузка карты…</div>'; return; }
+  if(!CARD.owned){
+    box.innerHTML='<div class="cardHead"><b>Карта баланса</b><span class="chip">NFT</span></div>'
+      +'<p class="sub" style="margin:6px 0 0">Уникальная карта в профиле: свой цвет, свои NFT, перетаскивание.</p>'
+      +'<div class="rowz"><button class="btn" onclick="cardBuy()">Купить за '+fmt(CARD.price_coins)+' RCOIN</button></div>'
+      +'<p class="tiny">Или '+CARD.price_stars+' Stars — кнопка в боте: /card</p>';
+    return;
+  }
+  var stickers=(CARD.nfts||[]).map(function(n,i){
+    return '<img class="cardNft" data-i="'+i+'" src="/nft/'+n.id+'" style="left:'+n.x+'%;top:'+n.y+'%" draggable="false" alt="">';
+  }).join('');
+  var owned=CARD.colors||[];
+  var all=CARD.all_colors||[];
+  var prices=CARD.color_prices||{};
+  var dots=all.map(function(c){
+    var has=owned.indexOf(c)>=0;
+    return '<button class="bcDot'+(has?'':' lock')+'" style="background:'+c+'" onclick="'+(has?("cardColor('"+c+"')"):("cardBuyColor('"+c+"')"))+'"></button>';
+  }).join('');
+  box.innerHTML='<div class="cardHead"><b>Карта баланса</b>'
+    +'<button class="mini" onclick="cardAdd()">+ NFT</button></div>'
+    +'<div class="bcard" id="bcard" style="--cc:'+CARD.color+'">'
+    +'<div class="bcTop"><svg class="i sm"><use href="#i-diamond"/></svg><b>'+(ME?fmt(ME.balance):'0')+'</b><span>RCOIN</span></div>'
+    +'<div class="bcChip"></div>'
+    +'<div class="bcName">'+((ME&&ME.name)||'Игрок')+'</div>'
+    +'<div class="bcNum" id="bcNum"></div>'+stickers+'</div>'
+    +'<div class="bcColors">'+dots+'</div>';
+  cardBind();
+  cardNumAnim(document.getElementById('bcNum'), CARD.uid||0);
+  var home=document.getElementById('cardHome');
+  if(home){ home.innerHTML=CARD.owned ? '<div class="bcard" style="--cc:'+CARD.color+'">'
+    +'<div class="bcTop"><svg class="i sm"><use href="#i-diamond"/></svg><b>'+(ME?fmt(ME.balance):'0')+'</b><span>RCOIN</span></div>'
+    +'<div class="bcChip"></div><div class="bcName">'+((ME&&ME.name)||'Игрок')+'</div></div>' : ''; }
+}
+function cardAdd(){
+  if(!CARD || !CARD.owned) return;
+  api('nft_state', {}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    var items=(j.items||[]).slice(0,12);
+    if(!items.length){ toast('Нет NFT'); return; }
+    var h='<div class="h"><h2>Добавить NFT</h2><button class="mini" onclick="closeModal()">Закрыть</button></div>'
+      +'<div class="pickgrid">';
+    items.forEach(function(it){
+      h+='<div class="pick" onclick="cardPlace('+it.id+')"><img src="/nft/'+it.id+'" alt=""><b>'+safe(it.name)+'</b></div>';
+    });
+    showSheet(h+'</div>');
+  });
+}
+function cardPlace(id){
+  if(!CARD) return;
+  if((CARD.nfts||[]).length>=4){ toast('Максимум 4 NFT'); return; }
+  CARD.nfts=(CARD.nfts||[]).concat([{id:id, x:10+Math.random()*55, y:20+Math.random()*55}]);
+  closeModal(); cardRender(); cardSave();
+}
+function cardBind(){
+  var card=document.getElementById('bcard'); if(!card) return;
+  Array.prototype.forEach.call(card.querySelectorAll('.cardNft'), function(el){
+    el.addEventListener('pointerdown', function(ev){
+      ev.preventDefault();
+      try { el.setPointerCapture(ev.pointerId); } catch(e){}
+      var r=card.getBoundingClientRect();
+      function move(e){
+        var x=Math.max(0, Math.min(74, (e.clientX-r.left)/r.width*100));
+        var y=Math.max(0, Math.min(80, (e.clientY-r.top)/r.height*100));
+        el.style.left=x+'%'; el.style.top=y+'%';
+        var i=+el.dataset.i; if(CARD.nfts[i]){ CARD.nfts[i].x=x; CARD.nfts[i].y=y; }
+      }
+      function up(){
+        el.removeEventListener('pointermove', move);
+        el.removeEventListener('pointerup', up);
+        el.removeEventListener('pointercancel', up);
+        cardSave();
+      }
+      el.addEventListener('pointermove', move);
+      el.addEventListener('pointerup', up);
+      el.addEventListener('pointercancel', up);
+    });
+  });
+}
+var MF=null, MFT=null;
+function mfStop(){ if(MFT){ clearInterval(MFT); MFT=null; } }
+function mfPoll(){
+  mfStop();
+  MFT=setInterval(function(){
+    if(!MF || !MF.code){ mfStop(); return; }
+    api('mafia', {action:'state'}).then(function(j){ if(j && j.ok){ MF=j; mfRender(); } });
+  }, 2500);
+}
+function mfOpen(){
+  api('mafia', {action:'state'}).then(function(j){
+    if(j && j.ok){ MF=j; mfRender(); mfPoll(); } else { MF=null; mfLobby(); }
+  });
+}
+function mfLobby(){
+  mfStop();
+  showSheet('<div class="h"><h2>Мафия</h2><button class="mini" onclick="closeModal()">Закрыть</button></div>'
+    +'<p class="sub" style="margin:4px 0 10px">Собери компанию: вход по коду комнаты.</p>'
+    +'<div class="rowz"><button class="btn" onclick="mfCreate()">Создать игру</button></div>'
+    +'<div class="betrow"><input id="mfCode" type="number" inputmode="numeric" placeholder="Код комнаты">'
+    +'<button class="mini" onclick="mfJoin()">Войти</button></div>');
+}
+function mfCreate(){
+  api('mafia', {action:'create'}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    MF=j; mfRender(); mfPoll();
+  });
+}
+function mfJoin(){
+  var el=document.getElementById('mfCode');
+  var code=el?el.value.trim():'';
+  if(!code){ toast('Введи код'); return; }
+  api('mafia', {action:'join', code:code}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    MF=j; mfRender(); mfPoll();
+  });
+}
+function mfRender(){
+  if(!MF) return mfLobby();
+  var rows=MF.players.map(function(p,i){
+    var tag=p.bot?' <span class="tiny">бот</span>':'';
+    var cls=p.you?' style="border-color:rgba(124,92,255,.7)"':'';
+    if(MF.phase==='lobby') return '<div class="mg-row"'+cls+'>'+safe(p.name)+tag+'</div>';
+    if(!p.alive) return '<div class="mg-row" style="opacity:.4">'+safe(p.name)+' · выбыл</div>';
+    if(MF.phase==='night' && MF.me==='mafia' && !p.you)
+      return '<button class="wg-btn" onclick="mfAct(\'night\','+p.uid+')">'+safe(p.name)+tag+'</button>';
+    if(MF.phase==='day' && !p.you)
+      return '<button class="wg-btn" onclick="mfAct(\'vote\','+p.uid+')">'+safe(p.name)+tag+'</button>';
+    return '<div class="mg-row'+(p.you?' you':'')+'">'+safe(p.name)+tag+'</div>';
+  }).join('');
+  var head='<div class="h"><h2>Мафия</h2><span class="chip a">'+MF.code+'</span></div>';
+  var role='<p class="sub" style="margin:2px 0 6px">Ты: '+(MF.me==='mafia'?'<b>мафия</b>':(MF.me?'горожанин':'наблюдатель'))+' · фаза: '+MF.phase+'</p>';
+  var ctrl='';
+  if(MF.phase==='lobby'){
+    ctrl='<div class="rowz">'
+      +(MF.host?'<button class="btn" onclick="mfCmd(\'fill\')">Заполнить ботами</button>':'')
+      +(MF.can_start&&MF.host?'<button class="btn ghost" onclick="mfCmd(\'start\')">Начать</button>':'')
+      +'</div><p class="tiny">Код комнаты: <b>'+MF.code+'</b> — отправь друзьям.</p>';
+  }
+  if(MF.phase==='over') ctrl='<div class="rowz"><button class="btn" onclick="mfCmd(\'create\')">Новая игра</button></div>';
+  var log='<div class="mg-log">'+(MF.log||[]).map(function(l){ return '<div>'+safe(l)+'</div>'; }).join('')+'</div>';
+  showSheet(head+role+'<div class="wg-grid g2">'+rows+'</div>'+log+ctrl);
+}
+function mfCmd(action){
+  api('mafia', {action:action}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    MF=j; mfRender();
+  });
+}
+function mfAct(action, idx){
+  var p=MF.players[idx]; if(!p) return;
+  api('mafia', {action:action, target:idx}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    MF=j; mfRender();
+  });
+}
+var MG=null;
+function wgSocial(id){ if(id==='mafia') wgMafia(); else wgBunker(); }
+function wgMafia(){
+  var names=['Крот','Тень','Соня','Пик'];
+  MG={alive:[{n:'Ты',you:true}].concat(names.map(function(n){ return {n:n}; })),
+      mafia:names[Math.floor(Math.random()*4)], round:1, over:false,
+      log:['Ночь. Город засыпает, просыпается мафия.']};
+  wgMafiaRender();
+}
+function wgMafiaVote(idx){
+  if(!MG || MG.over) return;
+  var p=MG.alive[idx];
+  if(!p || p.you) return;
+  MG.alive.splice(idx,1);
+  if(p.n===MG.mafia){ MG.over=true; MG.log.push(p.n+' — мафия. Победа города!'); return wgMafiaRender(); }
+  MG.log.push(p.n+' вышел: он был мирным.');
+  var targets=MG.alive.filter(function(x){ return !x.you && x.n!==MG.mafia; });
+  if(!targets.length){ MG.over=true; MG.log.push('Мафии не осталось. Победа города!'); return wgMafiaRender(); }
+  var victim=targets[Math.floor(Math.random()*targets.length)];
+  MG.alive.splice(MG.alive.indexOf(victim),1);
+  MG.round++;
+  MG.log.push('Ночью убит '+victim.n+'.');
+  var left=MG.alive.filter(function(x){ return !x.you; });
+  if(left.length<=1 && !MG.over){ MG.over=true; MG.log.push('Мафия почти у цели. Поражение.'); }
+  wgMafiaRender();
+}
+function wgMafiaRender(){
+  var rows=MG.alive.map(function(p,i){
+    return p.you ? '<div class="mg-row you">Ты</div>'
+      : '<button class="wg-btn" onclick="wgMafiaVote('+i+')">'+p.n+'</button>';
+  }).join('');
+  var body='<p class="tiny" style="margin:2px 0 0">Живых: '+MG.alive.length+' · раунд '+MG.round+'</p>'
+    +'<div class="mg-log">'+MG.log.slice(-6).map(function(l){ return '<div>'+l+'</div>'; }).join('')+'</div>'
+    +'<div class="wg-grid g2">'+rows+'</div>'
+    +(MG.over ? '<div class="wg-row"><button class="btn" onclick="wgMafia()">Заново</button></div>' : '');
+  wgSheet('Мафия · против ботов', body+'<div id="wgRes" class="wg-res"></div>');
+}
+var BG_=null;
+var BUNKER_CAT=['Ядерная зима','Пандемия','Наводнение','Метеорит','Бунт машин'];
+var BUNKER_TRAITS=['Врач','Инженер','Охотник','Повар','Военный','Химик','Механик','Психолог'];
+function wgBunker(){
+  BG_={cat:BUNKER_CAT[Math.floor(Math.random()*BUNKER_CAT.length)],
+       you:[BUNKER_TRAITS[Math.floor(Math.random()*BUNKER_TRAITS.length)],
+            BUNKER_TRAITS[Math.floor(Math.random()*BUNKER_TRAITS.length)]],
+       bots:['Крот','Тень','Соня','Пик'], round:1, over:false};
+  wgBunkerRender();
+}
+function wgBunkerOut(i){
+  if(!BG_ || BG_.over) return;
+  var name=BG_.bots[i];
+  BG_.bots.splice(i,1);
+  BG_.round++;
+  if(BG_.bots.length<=1){ BG_.over=true; }
+  wgBunkerRender(name);
+}
+function wgBunkerRender(last){
+  var rows=BG_.bots.map(function(b,i){
+    return '<button class="wg-btn" onclick="wgBunkerOut('+i+')">'+b+'</button>';
+  }).join('');
+  var body='<p class="tiny" style="margin:2px 0 0">Катастрофа: <b>'+BG_.cat+'</b> · мест 5</p>'
+    +'<div class="mg-log"><div>Твои навыки: '+BG_.you.join(' · ')+'</div>'
+    +(last ? '<div>Выгнан: '+last+'</div>' : '<div>Бункер закрывается. Решай, кто лишний.</div>')
+    +(BG_.over ? '<div>Ты в бункере. Выжил!</div>' : '')+'</div>'
+    +'<div class="wg-grid g2">'+rows+'</div>'
+    +(BG_.over ? '<div class="wg-row"><button class="btn" onclick="wgBunker()">Заново</button></div>' : '');
+  wgSheet('Бункер · против ботов', body+'<div id="wgRes" class="wg-res"></div>');
+  if(BG_.over) confetti(30);
 }
 function boot(){
   api('me').then(function(j){
     if(!j.ok){ toast(j.err||'Открой приложение через бота'); return; }
-    ME = j; setBal(j.balance);
+    ME = j; setBal(j.balance); renderGames(); cardLoad();
     if(j.theme) SERVER_THEME = j.theme;
     setTicker(j.ticker);
     applyTheme();
@@ -8109,26 +8490,55 @@ function eMode(m, ev){
   $('modeChip').textContent = chips[m] || m;
   var rb = $('coinRows');
   if(rb) rb.style.display = (m==='coinnft' || m==='coincoin') ? 'block' : 'none';
+  var dbox = document.getElementById('dialBox');
+  if(dbox) dbox.style.display = (m==='coinnft' || m==='coincoin') ? 'none' : 'grid';
+  if(m==='coinnft' || m==='coincoin'){ coinDialBase(UPG_CHANCE[2], 2); coinDialSet(0, true); }
   eRender();
+}
+var UPG_CHANCE = {1.5:55, 2:42, 3:28, 5:15};
+function coinDialBase(chance, mult){
+  var pct=document.getElementById('coinDialPct'), ch=document.getElementById('coinDialChance');
+  if(pct) pct.textContent='×'+mult;
+  if(ch) ch.textContent=Math.round(chance)+'%';
+  var el=document.getElementById('coinDialSvg'); if(!el) return;
+  var r=84, c=2*Math.PI*r, win=c*Math.max(1,Math.min(99,chance))/100;
+  el.innerHTML='<circle cx="100" cy="100" r="'+r+'" fill="none" stroke="rgba(255,255,255,.07)" stroke-width="16"/>'
+    +'<circle cx="100" cy="100" r="'+r+'" fill="none" stroke="url(#upgGrad)" stroke-width="16" stroke-linecap="round"'
+    +' stroke-dasharray="'+win.toFixed(2)+' '+(c-win).toFixed(2)+'" transform="rotate(-90 100 100)"/>'
+    +'<defs><linearGradient id="upgGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/>'
+    +'<stop offset="1" stop-color="#4ce0a4"/></linearGradient></defs>'
+    +'<g id="coinNeedle" class="ndl" style="transform-origin:100px 100px">'
+    +'<polygon points="88,4 112,4 100,28" fill="#fff" style="filter:drop-shadow(0 2px 6px rgba(0,0,0,.55))"/>'
+    +'<polygon points="93,7 107,7 100,23" fill="rgba(124,92,255,.75)"/></g>';
+}
+function coinDialSet(deg, fast){
+  var g=document.getElementById('coinNeedle'); if(!g) return;
+  g.classList.toggle('fast', !!fast);
+  g.style.transform='rotate('+deg+'deg)';
 }
 function eCoinSpin(mult){
   var mode = (E.mode==='coincoin') ? 'coincoin' : 'coinnft';
-  var body = {bet:E.bet, mult:mult};
-  var j = 0;
-  api(mode==='coincoin' ? 'upg_coin_coin' : 'upg_coin_nft', body).then(function(res){
-    if(!res.ok){ toast(res.err||'Не удалось'); if(res.balance!=null) setBal(res.balance); return; }
-    if(res.balance!=null) setBal(res.balance);
-    if(res.win && res.item){
-      showSheet('<div style="text-align:center"><span class="chip">ПОБЕДА ×'+mult+'</span>'
-        +'<img class="fullimg" src="'+safe(res.item.url)+'" alt="" style="margin:10px 0">'
-        +'<h3>'+safe(res.item.name)+'</h3><p class="sub">Шанс '+res.chance+'%</p>'
-        +'<button class="btn" style="margin-top:12px" onclick="closeModal()">Забрать</button></div>');
-    } else if(res.win){
-      showSheet('<div style="text-align:center"><span class="chip">ПОБЕДА</span><h3>+'+fmt(res.payout||0)+' RCOIN</h3></div>');
-    } else {
-      showSheet('<div style="text-align:center"><span class="chip">ПРОИГРЫШ</span><h3>Не в этот раз</h3>'
-        +'<p class="sub">Шанс был '+res.chance+'% · выпало '+res.check+'</p></div>');
-    }
+  var chance = UPG_CHANCE[mult] || 20;
+  coinDialBase(chance, mult);
+  coinDialSet(360*4 + Math.random()*300, false);
+  api(mode==='coincoin' ? 'upg_coin_coin' : 'upg_coin_nft', {bet:E.bet, mult:mult}).then(function(res){
+    var check = (res && res.check!=null) ? Number(res.check) : (res.win ? chance/2 : chance + (100-chance)/2);
+    coinDialSet(360*4 + check*3.6, true);
+    setTimeout(function(){
+      if(!res.ok){ toast(res.err||'Не удалось'); if(res.balance!=null) setBal(res.balance); return; }
+      if(res.balance!=null) setBal(res.balance);
+      if(res.win && res.item){
+        showSheet('<div style="text-align:center"><span class="chip">ПОБЕДА ×'+mult+'</span>'
+          +'<img class="fullimg" src="'+safe(res.item.url)+'" alt="" style="margin:10px 0">'
+          +'<h3>'+safe(res.item.name)+'</h3><p class="sub">Шанс '+res.chance+'%</p>'
+          +'<button class="btn" style="margin-top:12px" onclick="closeModal()">Забрать</button></div>');
+      } else if(res.win){
+        showSheet('<div style="text-align:center"><span class="chip">ПОБЕДА</span><h3>+'+fmt(res.payout||0)+' RCOIN</h3></div>');
+      } else {
+        showSheet('<div style="text-align:center"><span class="chip">ПРОИГРЫШ</span><h3>Не в этот раз</h3>'
+          +'<p class="sub">Шанс был '+res.chance+'% · выпало '+res.check+'</p></div>');
+      }
+    }, 760);
     loadNfts(); loadArchive();
   });
 }
@@ -8296,7 +8706,7 @@ function loadArchive(){
 
 /* ============ модалки / эффекты ============ */
 function showSheet(h){ $('sheet').innerHTML=h; $('modal').classList.add('show'); }
-function closeModal(){ $('modal').classList.remove('show'); }
+function closeModal(){ mfStop(); $('modal').classList.remove('show'); }
 function confetti(n){
   var box=document.createElement('div'); box.className='confetti';
   var cols=['#7c5cff','#4f8bff','#ffd98a','#4ce0a4','#fff'];
@@ -8503,6 +8913,7 @@ document.addEventListener('keydown', function(e){ if(e.key==='Escape') closeModa
 eMode('nft', null);
 applyTheme();
 boot();
+cardLoad();
 
 
 var GAME_ICONS = {
@@ -8523,27 +8934,158 @@ var WEB_GAMES = [
   {id:'coin', name:'Монетка', icon:'coin', desc:'Орёл или решка на баланс', grad:'linear-gradient(140deg,#2b1846,#7a3cff)'},
   {id:'dice', name:'Кубик', icon:'dice', desc:'Бросок с выплатой ×6', grad:'linear-gradient(140deg,#122030,#2a8fff)'},
   {id:'mines', name:'Мины', icon:'mine', desc:'Открывай клетки, забирай ставку', grad:'linear-gradient(140deg,#1d1020,#ff3d8b)'},
-  {id:'crash', name:'Краш', icon:'crash', desc:'Забери до взлёта', grad:'linear-gradient(140deg,#0d1418,#22d3a6)'},
+  {id:'wheel', name:'Рулетка', icon:'crash', desc:'×2, ×4 и ×8 из пула', grad:'linear-gradient(140deg,#0d1418,#22d3a6)'},
   {id:'mafia', name:'Мафия', icon:'mafia', desc:'Роли в личку, ночь и город', grad:'linear-gradient(140deg,#141018,#c026d3)'},
   {id:'bunker', name:'Бункер', icon:'bunker', desc:'Катастрофа и 5 мест', grad:'linear-gradient(140deg,#15120c,#eab308)'}
 ];
 function renderGames(){
   var box = document.getElementById('gamesGrid'); if(!box) return;
-  if(!WEB_GAMES_TS){ return; }
   var html = '';
   WEB_GAMES.forEach(function(g, i){
     html += '<button class="game-card" style="--g:'+g.grad+';animation-delay:'+(i*40)+'ms" onclick="openGame(\''+g.id+'\')">'
-          + '<div class="game-ic">'+g.icon+'</div><b>'+g.name+'</b><small>'+g.desc+'</small></button>';
+          + '<div class="game-ic">'+gIcon(g.icon)+'</div><b>'+g.name+'</b><small>'+g.desc+'</small></button>';
   });
   box.innerHTML = html;
   document.getElementById('gamesTitle').textContent = 'Всё на месте';
 }
+var WG = {id:'coin', busy:false, state:null};
+
+function wgSheet(title, body){
+  showSheet('<div class="h"><h2>'+title+'</h2><button class="mini" onclick="closeModal()">Закрыть</button></div>'
+    + '<div class="betrow"><input id="wgBet" type="number" inputmode="numeric" min="1000" step="1000" value="10000">'
+    + '<button class="mini" onclick="wgQuick(1000)">1К</button>'
+    + '<button class="mini" onclick="wgQuick(10000)">10К</button>'
+    + '<button class="mini" onclick="wgQuick(100000)">100К</button></div>'
+    + '<div id="wgBody">'+body+'</div>');
+}
+function wgQuick(n){ var el=document.getElementById('wgBet'); if(el) el.value=n; }
+function wgBet(){
+  var el=document.getElementById('wgBet');
+  var v=el?parseInt(el.value,10):0;
+  if(!isFinite(v)||v<1000){ v=1000; if(el) el.value=v; }
+  return v;
+}
+function wgRes(html, win){
+  var r=document.getElementById('wgRes');
+  if(r) r.innerHTML=html;
+  if(win) confetti(30);
+}
 function openGame(id){
-  if(id==='mafia'||id==='bunker'){ tgCmd(id); return; }
-  var tg = window.Telegram && window.Telegram.WebApp;
-  if(tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
-  if(typeof go==='function') go('home');
-  toast('Игра «'+id+'» открывается на главной — ставка кнопками ниже');
+  if(id==='bunker'){ wgBunker(); return; }
+  if(id==='mafia'){ mfOpen(); return; }
+  haptic();
+  WG.busy=false; WG.id=id;
+  if(id==='coin'){
+    wgSheet('Монетка', '<p class="tiny" style="margin:2px 0 0">Выплата ×1.95 от ставки.</p>'
+      + '<div class="wg-grid g2"><button class="wg-btn" onclick="wgCoin(\'heads\')">Орёл</button>'
+      + '<button class="wg-btn" onclick="wgCoin(\'tails\')">Решка</button></div><div id="wgRes" class="wg-res"></div>');
+  } else if(id==='dice'){
+    var b='';
+    for(var v=1; v<=6; v++) b+='<button class="wg-btn" onclick="wgDice('+v+')">'+v+'</button>';
+    wgSheet('Кубик', '<p class="tiny" style="margin:2px 0 0">Угадай число, выплата ×5.7.</p>'
+      + '<div class="wg-grid g3">'+b+'</div><div id="wgRes" class="wg-res"></div>');
+  } else if(id==='mines'){
+    wgMines(true);
+  } else if(id==='wheel'){
+    wgSheet('Рулетка', '<p class="tiny" style="margin:2px 0 0">Ставка уходит в пул, выплата из пула. От 10 000.</p>'
+      + '<div class="wg-grid g3">'
+      + '<button class="wg-btn" onclick="wgWheel(2)">×2</button>'
+      + '<button class="wg-btn" onclick="wgWheel(4)">×4</button>'
+      + '<button class="wg-btn" onclick="wgWheel(8)">×8</button></div><div id="wgRes" class="wg-res"></div>');
+  } else { toast('Эта игра открывается в боте'); }
+}
+function wgCoin(side){
+  if(WG.busy) return; WG.busy=true;
+  api('web_coin', {bet: wgBet(), side: side}).then(function(j){
+    WG.busy=false;
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    var name = j.result==='heads' ? 'Орёл' : 'Решка';
+    wgRes(j.win ? '<b class="win">'+name+' · +'+fmt(j.payout)+'</b>' : '<b class="lose">'+name+' · проигрыш</b>', j.win);
+  });
+}
+function wgDice(v){
+  if(WG.busy) return; WG.busy=true;
+  api('web_dice', {bet: wgBet(), value: v}).then(function(j){
+    WG.busy=false;
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    wgRes(j.win ? '<b class="win">Выпало '+j.result+' · +'+fmt(j.payout)+'</b>'
+                : '<b class="lose">Выпало '+j.result+' · проигрыш</b>', j.win);
+  });
+}
+function wgWheel(mult){
+  if(WG.busy) return;
+  var bet=wgBet();
+  if(bet<10000){ toast('Минимум 10 000 RCOIN'); return; }
+  WG.busy=true;
+  api('archive_spin_coins', {bet: bet, mult: mult}).then(function(j){
+    WG.busy=false;
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    wgRes(j.win ? '<b class="win">Победа ×'+mult+' · +'+fmt(j.payout||0)+'</b>'
+                : '<b class="lose">Мимо · проигрыш</b>', j.win);
+  });
+}
+function wgMinesGrid(st){
+  var cells='';
+  for(var i=0;i<25;i++){
+    var cls='wg-cell';
+    if(st.opened && st.opened.indexOf(i)>=0) cls+=' ok';
+    if(st.mines && st.mines.indexOf(i)>=0) cls+=' boom';
+    cells+='<button class="'+cls+'" onclick="wgMineOpen('+i+')"></button>';
+  }
+  return cells;
+}
+function wgMinesRender(j, first){
+  var st=(j && j.state) || WG.state;
+  if(!st){ toast((j && j.err) || 'Игра не открылась'); return; }
+  WG.state=st;
+  var active = st && st.bet>0 && !st.over;
+  var body='<p class="tiny" style="margin:2px 0 0">3 мины из 25. Множитель ×'+st.mult+' · вывод '+fmt(st.payout)+'</p>'
+    + '<div class="wg-mines">'+wgMinesGrid(st)+'</div>'
+    + (active
+        ? '<div class="wg-row"><button class="btn" onclick="wgMineCash()">Забрать '+fmt(st.payout)+'</button></div>'
+        : '<div class="wg-row"><button class="btn" onclick="wgMineStart()">Начать раунд</button></div>')
+    + '<div id="wgRes" class="wg-res"></div>';
+  if(first) wgSheet('Мины', body); else {
+    var b=document.getElementById('wgBody');
+    if(b) b.innerHTML=body;
+    var r=document.getElementById('wgRes');
+    if(r && j){ r.innerHTML = j.boom ? '<b class="lose">Мина · проигрыш</b>'
+                  : (j.win ? '<b class="win">Забрал '+fmt(j.payout)+'</b>' : ''); }
+    if(j && j.win) confetti(30);
+  }
+}
+function wgMines(first){
+  if(WG.busy && !first) return;
+  api('web_mines', {action:'state'}).then(function(j){ wgMinesRender(j, first); });
+}
+function wgMineStart(){
+  if(WG.busy) return; WG.busy=true;
+  api('web_mines', {action:'start', bet: wgBet()}).then(function(j){
+    WG.busy=false;
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    wgMinesRender(j, false);
+  });
+}
+function wgMineOpen(idx){
+  if(WG.busy) return; WG.busy=true;
+  api('web_mines', {action:'open', idx: idx}).then(function(j){
+    WG.busy=false;
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    wgMinesRender(j, false);
+  });
+}
+function wgMineCash(){
+  if(WG.busy) return; WG.busy=true;
+  api('web_mines', {action:'cash'}).then(function(j){
+    WG.busy=false;
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    wgMinesRender(j, false);
+  });
 }
 function tgCmd(cmd){
   var url = 'https://t.me/' + (BOTU || 'rubin_bot') + '?start=' + cmd;
@@ -8639,6 +9181,465 @@ async def _keepalive():
         await asyncio.sleep(600)
 
 
+# ============ МАФИЯ В ВЕБЕ: ЛОББИ И ПАРТИЯ ============
+MF_ROOMS = {}
+MF_U2C = {}
+MF_MAX = 5
+MF_BOTS = ["Крот", "Тень", "Соня", "Пик"]
+
+
+def mf_name(uid: int) -> str:
+    try:
+        return (uname(get_user(uid), False) or f"Игрок {uid % 1000}")[:24]
+    except Exception:
+        return f"Игрок {uid % 1000}"
+
+
+def mf_code() -> str:
+    for _ in range(80):
+        c = str(random.randint(1000, 9999))
+        if c not in MF_ROOMS:
+            return c
+    return str(random.randint(1000, 9999))
+
+
+def mf_room(uid: int):
+    return MF_ROOMS.get(MF_U2C.get(uid, ""))
+
+
+def mf_check(room: dict) -> bool:
+    alive = [p for p in room["players"] if p["alive"]]
+    mafia_alive = any(p.get("role") == "mafia" and p["alive"] for p in room["players"])
+    if not mafia_alive:
+        room["phase"] = "over"
+        room["log"].append("Мафия мертва. Победа города!")
+        return True
+    if len(alive) <= 2:
+        room["phase"] = "over"
+        room["log"].append("Мафия почти у цели. Победа мафии!")
+        return True
+    return False
+
+
+def mf_bot_vote(room: dict):
+    for p in room["players"]:
+        if p["alive"] and p["bot"]:
+            cand = [x for x in room["players"] if x["alive"] and x["uid"] != p["uid"]]
+            if cand:
+                room["votes"][p["uid"]] = random.choice(cand)["uid"]
+
+
+def mf_kill(room: dict, target: int):
+    for p in room["players"]:
+        if p["uid"] == target and p["alive"]:
+            p["alive"] = False
+            room["log"].append("Ночью убит " + p["name"] + ".")
+            return
+
+
+def mf_night_to_day(room: dict):
+    """Мафия-бот убивает сразу, город просыпается и боты голосуют."""
+    mafia = next((p for p in room["players"] if p.get("role") == "mafia"), None)
+    if mafia and mafia["bot"]:
+        cand = [p for p in room["players"] if p["alive"] and p["uid"] != mafia["uid"]]
+        if cand:
+            mf_kill(room, random.choice(cand)["uid"])
+    if mf_check(room):
+        return
+    room["phase"] = "day"
+    room["votes"] = {}
+    mf_bot_vote(room)
+    room["log"].append("День. Город голосует.")
+
+
+def mf_resolve_day(room: dict):
+    humans = [p for p in room["players"] if p["alive"] and not p["bot"]]
+    if any(p["uid"] not in room["votes"] for p in humans):
+        return
+    counts = {}
+    for t in room["votes"].values():
+        counts[t] = counts.get(t, 0) + 1
+    if counts:
+        top = max(counts.items(), key=lambda kv: kv[1])[0]
+        for p in room["players"]:
+            if p["uid"] == top and p["alive"]:
+                p["alive"] = False
+                room["log"].append("Город изгнал " + p["name"] + ".")
+    room["votes"] = {}
+    if mf_check(room):
+        return
+    room["phase"] = "night"
+    room["log"].append("Ночь. Мафия выбирает жертву.")
+    mf_night_to_day(room)
+
+
+def mf_view(room: dict, uid: int) -> dict:
+    role = next((p.get("role", "") for p in room["players"] if p["uid"] == uid), "")
+    alive = [p for p in room["players"] if p["alive"]]
+    return {"ok": True, "code": room["code"], "phase": room["phase"], "me": role,
+            "host": room["host"] == uid, "alive": len(alive),
+            "can_start": room["phase"] == "lobby" and len(room["players"]) >= 2,
+            "players": [{"uid": p["uid"], "name": p["name"], "alive": p["alive"], "bot": p["bot"],
+                         "you": p["uid"] == uid, "role": p.get("role") if room["phase"] == "over" or p["uid"] == uid else ""}
+                        for p in room["players"]],
+            "log": room["log"][-10:]}
+
+
+def api_mafia(u, body):
+    uid = u["user_id"]
+    act = str(body.get("action") or "state")
+    room = mf_room(uid)
+
+    if act == "create":
+        if room and room["phase"] != "over":
+            return mf_view(room, uid)
+        if room:
+            MF_ROOMS.pop(room["code"], None)
+        code = mf_code()
+        room = {"code": code, "host": uid, "phase": "lobby", "votes": {}, "log": ["Лобби создано."],
+                "players": [{"uid": uid, "name": mf_name(uid), "bot": False, "alive": True}]}
+        MF_ROOMS[code] = room
+        MF_U2C[uid] = code
+        return mf_view(room, uid)
+
+    if act == "join":
+        code = str(body.get("code") or "").strip()
+        room = MF_ROOMS.get(code)
+        if not room:
+            return w_err("Комната не найдена")
+        if room["phase"] != "lobby":
+            return w_err("Игра уже идёт")
+        if len(room["players"]) >= MF_MAX:
+            return w_err("Мест нет")
+        if not any(p["uid"] == uid for p in room["players"]):
+            room["players"].append({"uid": uid, "name": mf_name(uid), "bot": False, "alive": True})
+        MF_U2C[uid] = code
+        return mf_view(room, uid)
+
+    if act == "leave":
+        if room:
+            room["players"] = [p for p in room["players"] if p["uid"] != uid]
+            MF_U2C.pop(uid, None)
+            if not room["players"]:
+                MF_ROOMS.pop(room["code"], None)
+        return {"ok": True}
+
+    if not room:
+        return w_err("Ты не в игре")
+
+    if act == "fill":
+        if room["host"] != uid:
+            return w_err("Заполнить может создатель")
+        if room["phase"] != "lobby":
+            return w_err("Игра уже идёт")
+        have = {p["name"] for p in room["players"]}
+        for name in MF_BOTS:
+            if len(room["players"]) >= MF_MAX:
+                break
+            if name not in have:
+                room["players"].append({"uid": -random.randint(100000, 999999), "name": name, "bot": True, "alive": True})
+        return mf_view(room, uid)
+
+    if act == "start":
+        if room["host"] != uid:
+            return w_err("Начать может создатель")
+        if room["phase"] != "lobby":
+            return w_err("Игра уже идёт")
+        if len(room["players"]) < 2:
+            return w_err("Нужно хотя бы 2 игрока")
+        for p in room["players"]:
+            p["alive"] = True
+            p["role"] = "city"
+        random.choice(room["players"])["role"] = "mafia"
+        room["phase"] = "night"
+        room["votes"] = {}
+        room["log"] = ["Игра началась. Мафия выбирает жертву."]
+        mf_night_to_day(room)
+        return mf_view(room, uid)
+
+    if act == "night":
+        if room["phase"] != "night":
+            return w_err("Сейчас день")
+        if next((p.get("role") for p in room["players"] if p["uid"] == uid), "") != "mafia":
+            return w_err("Жертву выбирает мафия")
+        try:
+            target = int(body.get("target"))
+        except (TypeError, ValueError):
+            return w_err("Выбери жертву")
+        mf_kill(room, target)
+        if mf_check(room):
+            return mf_view(room, uid)
+        room["phase"] = "day"
+        room["votes"] = {}
+        mf_bot_vote(room)
+        room["log"].append("День. Город голосует.")
+        return mf_view(room, uid)
+
+    if act == "vote":
+        if room["phase"] != "day":
+            return w_err("Голосование сейчас недоступно")
+        me = next((p for p in room["players"] if p["uid"] == uid), None)
+        if not me or not me["alive"]:
+            return w_err("Мёртвые не голосуют")
+        try:
+            target = int(body.get("target"))
+        except (TypeError, ValueError):
+            return w_err("Выбери игрока")
+        room["votes"][uid] = target
+        mf_resolve_day(room)
+        return mf_view(room, uid)
+
+    return mf_view(room, uid)
+
+
+# ============ КАРТА БАЛАНСА ============
+CARD_PRICE_COINS = 1_500_000_000
+CARD_PRICE_STARS = 150
+CARD_COLORS = ["#3b82f6", "#7c5cff", "#0f172a"]
+CARD_COLOR_PRICES = {"#3b82f6": 0, "#7c5cff": 400_000_000, "#0f172a": 700_000_000}
+
+
+def card_key(uid: int) -> str:
+    return f"card:{uid}"
+
+
+def card_get(uid: int) -> dict:
+    raw = kv_get(card_key(uid))
+    try:
+        d = json.loads(raw) if raw else {}
+    except Exception:
+        d = {}
+    d.setdefault("owned", False)
+    d.setdefault("color", CARD_COLORS[0])
+    d.setdefault("colors", [CARD_COLORS[0]])
+    d.setdefault("nfts", [])
+    return d
+
+
+def card_save(uid: int, d: dict):
+    kv_set(card_key(uid), json.dumps(d))
+
+
+def card_grant(uid: int) -> dict:
+    d = card_get(uid)
+    d["owned"] = True
+    d["bought"] = now()
+    card_save(uid, d)
+    return d
+
+
+def card_buy_coins(uid: int) -> dict:
+    d = card_get(uid)
+    if d["owned"]:
+        return {"ok": False, "err": "Карта уже есть — открой профиль"}
+    if not spend(uid, CARD_PRICE_COINS):
+        u = get_user(uid)
+        return {"ok": False, "err": f"Нужно {fmt(CARD_PRICE_COINS)} RCOIN, на балансе {fmt(u['balance_coin'])}"}
+    card_grant(uid)
+    return {"ok": True, "card": card_get(uid)}
+
+
+def api_card_state(u, body):
+    d = card_get(u["user_id"])
+    d.update({"ok": True, "price_coins": CARD_PRICE_COINS, "price_stars": CARD_PRICE_STARS,
+              "all_colors": CARD_COLORS, "color_prices": CARD_COLOR_PRICES, "uid": u["user_id"]})
+    return d
+
+
+def api_card_buy_color(u, body):
+    uid = u["user_id"]
+    d = card_get(uid)
+    if not d.get("owned"):
+        return w_err("Сначала купи карту")
+    color = str(body.get("color") or "")
+    if color not in CARD_COLORS:
+        return w_err("Такого цвета нет")
+    if color in d.get("colors", []):
+        return {"ok": True, "card": d, "already": True}
+    price = CARD_COLOR_PRICES.get(color, 0)
+    if price and not spend(uid, price):
+        return w_err(f"Нужно {fmt(price)} RCOIN")
+    d["colors"] = sorted(set(list(d.get("colors") or []) + [color]))
+    d["color"] = color
+    card_save(uid, d)
+    return {"ok": True, "card": d}
+
+
+def api_market_web(u, body):
+    uid = u["user_id"]
+    mine = q("SELECT COUNT(*) n FROM nft_items WHERE owner_id=? AND name LIKE 'Redo%'", (uid,), one=True)["n"]
+    return {"ok": True, "left": redo_edition_left(), "price": 25_000_000,
+            "total": REDO_EDITION, "mine": mine or 0}
+
+
+def api_card_buy(u, body):
+    return card_buy_coins(u["user_id"])
+
+
+def api_card_save(u, body):
+    uid = u["user_id"]
+    d = card_get(uid)
+    if not d.get("owned"):
+        return w_err("Сначала купи карту")
+    color = str(body.get("color") or "")
+    if color in d.get("colors", []):
+        d["color"] = color
+    raw = body.get("nfts")
+    if isinstance(raw, list):
+        out = []
+        for it in raw[:4]:
+            try:
+                nid = int(it.get("id"))
+                nx = max(0.0, min(92.0, float(it.get("x"))))
+                ny = max(0.0, min(88.0, float(it.get("y"))))
+            except (TypeError, ValueError):
+                continue
+            if q("SELECT 1 FROM nft_items WHERE id=? AND owner_id=?", (nid, uid), one=True):
+                out.append({"id": nid, "x": round(nx, 2), "y": round(ny, 2)})
+        d["nfts"] = out
+    card_save(uid, d)
+    return {"ok": True, "card": d}
+
+
+# ============ ВЕБ-ИГРЫ (RCOIN) ============
+WEB_GAME_MIN = 1_000
+WEB_MINES_N = 25
+WEB_MINES_CNT = 3
+
+
+def _mines_key(uid: int) -> str:
+    return f"webmines:{uid}"
+
+
+def _mines_mult(k: int) -> float:
+    """Честный множитель за k открытых безопасных клеток при 3 минах из 25."""
+    m = 1.0
+    for i in range(max(0, k)):
+        m *= (WEB_MINES_N - i) / (WEB_MINES_N - WEB_MINES_CNT - i)
+    return round(m * 0.97, 2)
+
+
+def _mines_view(st) -> dict:
+    if not st:
+        return {"bet": 0, "opened": [], "over": True, "mult": 1.0, "next": _mines_mult(1),
+                "payout": 0, "mines": [], "boom": -1}
+    opened = list(st.get("opened") or [])
+    over = bool(st.get("over"))
+    mult = _mines_mult(len(opened))
+    return {"bet": int(st.get("bet") or 0), "opened": opened, "over": over,
+            "mult": mult, "next": _mines_mult(len(opened) + 1),
+            "payout": int(int(st.get("bet") or 0) * mult) if opened else 0,
+            "mines": sorted(st.get("mines") or []) if over else [],
+            "boom": int(st.get("boom", -1))}
+
+
+def _mines_save(uid: int, st):
+    kv_set(_mines_key(uid), json.dumps(st))
+
+
+def api_web_coin(u, body):
+    bet = w_bet(u, body, WEB_GAME_MIN)
+    if not bet:
+        return w_err(f"Ставка от {fmt(WEB_GAME_MIN)}")
+    side = str(body.get("side") or "").lower()
+    if side not in ("heads", "tails"):
+        return w_err("Выбери сторону монеты")
+    err = w_spend(u, bet, WEB_GAME_MIN)
+    if err:
+        return err
+    res = random.choice(("heads", "tails"))
+    win = res == side
+    payout = int(bet * 1.95) if win else 0
+    bal = settle(u["user_id"], "coin", bet, payout, "веб: монетка")
+    return {"ok": True, "result": res, "win": win, "payout": payout, "balance": bal}
+
+
+def api_web_dice(u, body):
+    bet = w_bet(u, body, WEB_GAME_MIN)
+    if not bet:
+        return w_err(f"Ставка от {fmt(WEB_GAME_MIN)}")
+    try:
+        need = int(body.get("value", 0))
+    except (TypeError, ValueError):
+        need = 0
+    if not 1 <= need <= 6:
+        return w_err("Выбери число от 1 до 6")
+    err = w_spend(u, bet, WEB_GAME_MIN)
+    if err:
+        return err
+    val = random.randint(1, 6)
+    win = val == need
+    payout = int(bet * 5.7) if win else 0
+    bal = settle(u["user_id"], "dice", bet, payout, f"веб: кубик на {need}")
+    return {"ok": True, "result": val, "win": win, "payout": payout, "balance": bal}
+
+
+def api_web_mines(u, body):
+    uid = u["user_id"]
+    act = str(body.get("action") or "state")
+    raw = kv_get(_mines_key(uid))
+    try:
+        st = json.loads(raw) if raw else None
+    except Exception:
+        st = None
+
+    if act == "start":
+        bet = w_bet(u, body, WEB_GAME_MIN)
+        if not bet:
+            return w_err(f"Ставка от {fmt(WEB_GAME_MIN)}")
+        if st and not st.get("over") and int(st.get("bet") or 0) > 0:
+            return w_err("Сначала заверши текущий раунд")
+        err = w_spend(u, bet, WEB_GAME_MIN)
+        if err:
+            return err
+        st = {"bet": bet, "mines": sorted(random.sample(range(WEB_MINES_N), WEB_MINES_CNT)),
+              "opened": [], "over": False, "boom": -1}
+        _mines_save(uid, st)
+        return {"ok": True, "state": _mines_view(st)}
+
+    if act == "open":
+        if not st or st.get("over") or not int(st.get("bet") or 0):
+            return w_err("Раунд не начат")
+        try:
+            idx = int(body.get("idx", -1))
+        except (TypeError, ValueError):
+            idx = -1
+        if not 0 <= idx < WEB_MINES_N:
+            return w_err("Неверная клетка")
+        if idx in st["opened"]:
+            return w_err("Клетка уже открыта")
+        if idx in st["mines"]:
+            st["over"] = True
+            st["boom"] = idx
+            _mines_save(uid, st)
+            bal = settle(uid, "mines", int(st["bet"]), 0, "веб: мины, подрыв")
+            return {"ok": True, "state": _mines_view(st), "boom": True,
+                    "win": False, "payout": 0, "balance": bal}
+        st["opened"].append(idx)
+        safe_left = WEB_MINES_N - WEB_MINES_CNT - len(st["opened"])
+        if safe_left <= 0:
+            payout = int(int(st["bet"]) * _mines_mult(len(st["opened"])))
+            st["over"] = True
+            _mines_save(uid, st)
+            bal = settle(uid, "mines", int(st["bet"]), payout, "веб: мины, всё поле")
+            return {"ok": True, "state": _mines_view(st), "boom": False,
+                    "win": True, "payout": payout, "balance": bal}
+        _mines_save(uid, st)
+        return {"ok": True, "state": _mines_view(st), "boom": False}
+
+    if act == "cash":
+        if not st or st.get("over") or not st.get("opened"):
+            return w_err("Нечего забирать")
+        payout = int(int(st["bet"]) * _mines_mult(len(st["opened"])))
+        st["over"] = True
+        _mines_save(uid, st)
+        bal = settle(uid, "mines", int(st["bet"]), payout, "веб: мины, вывод")
+        return {"ok": True, "state": _mines_view(st), "win": True,
+                "payout": payout, "balance": bal}
+
+    return {"ok": True, "state": _mines_view(st)}
+
+
 async def start_web():
     app = web.Application(client_max_size=20 * 1024 * 1024)
     app.router.add_get("/", page)
@@ -8657,7 +9658,10 @@ async def start_web():
     # Веб-приложение: бесплатная арена со ставками в игровой валюте, карьера и симулятор рынка.
     routes = {"upg_coin_nft": api_upg_coin_nft, "upg_coin_coin": api_upg_coin_coin, "upg_modes": api_upg_modes,
               "db_status": api_db_status, "ledger": api_ledger, "market_admin": api_market_admin_create, "market_redo": api_market_redo, "market": api_market_state, "arena_roster": api_arena_roster, "arena_roster_add": api_arena_roster_add, "me": a_me, "arena": a_arena, "arena_join": a_arena_join, "arena_add": a_arena_add, "arena_leave": a_arena_leave,
-              "snowman_state": a_snowman_state, "snowman_collect": a_snowman_collect, "snowman_build": a_snowman_build}
+              "snowman_state": a_snowman_state, "snowman_collect": a_snowman_collect, "snowman_build": a_snowman_build,
+              "web_coin": api_web_coin, "web_dice": api_web_dice, "web_mines": api_web_mines,
+              "card_state": api_card_state, "card_buy": api_card_buy, "card_save": api_card_save,
+              "card_color": api_card_buy_color, "market_web": api_market_web, "mafia": api_mafia}
     routes.update({"trade_state": api_trade_state, "trade_buy": api_trade_buy,
                    "trade_sell": api_trade_sell, "it_state": api_it_state,
                    "it_task": api_it_task, "nft_state": api_nft_state, "nft_mint": api_nft_mint, "nft_set": api_nft_set,
@@ -8703,11 +9707,6 @@ async def on_error(event: ErrorEvent):
     return True
 
 
-@dp.message(F.text.startswith("/"))
-async def unknown_command(message: Message, state: FSMContext):
-    await state.clear()
-    cmd = (message.text or "").split()[0]
-    await message.reply(f"Команда <code>{esc(cmd)}</code> не найдена.\n\nОткрой /start или /menu, список — <code>помощь</code>.")
 
 
 
@@ -9367,8 +10366,17 @@ def redo_buy(uid: int) -> dict:
     if redo_edition_left() <= 0:
         return {"ok": False, "err": "Тираж Redo распродан: 500/500"}
     price = 25_000_000
+    u = get_user(uid)
+    have = int(u["balance_coin"] or 0)
+    arch = int(u.get("archive_coin") or 0)
+    if have < price and arch > 0:  # деньги могли уехать в архив сверх лимита баланса
+        archive_withdraw(uid, price - have)
     if not spend(uid, price):
-        return {"ok": False, "err": f"Нужно {fmt(price)} RCOIN"}
+        u = get_user(uid)
+        err = f"Нужно {fmt(price)} RCOIN, на балансе {fmt(u['balance_coin'])}"
+        if int(u.get("archive_coin") or 0):
+            err += f", в архиве {fmt(u['archive_coin'])}"
+        return {"ok": False, "err": err}
     kv_set("redo:used", str(REDO_EDITION - redo_edition_left() + 1))
     n = market_admin_create(f"Redo #{REDO_EDITION - redo_edition_left() + 1}", "Космический",
                             "Abyss Violet", "epic", uid)
@@ -9398,9 +10406,18 @@ def api_market_redo(u, body):
 
 @dp.callback_query(F.data == "mk:redo")
 async def cb_market_redo(cb: CallbackQuery):
-    res = redo_buy(cb.from_user.id)
+    try:
+        res = redo_buy(cb.from_user.id)
+    except Exception:
+        log.exception("redo_buy failed")
+        return await ans(cb, "Ошибка при создании Redo — попробуй ещё раз", True)
     if not res.get("ok"):
-        return await ans(cb, res.get("err") or "Не получилось", True)
+        msg = res.get("err") or "Не получилось"
+        try:
+            await cb.message.reply(box("ПОКУПКА REDO", msg))
+        except Exception:
+            pass
+        return await ans(cb, msg, True)
     await ans(cb, f"Redo #{res['id']} твой. Осталось {res.get('left', 0)}", True)
     n = q("SELECT * FROM nft_items WHERE id=?", (int(res["id"]),), one=True)
     await cb.message.reply_photo(photo=f"{WEBAPP_URL}/nft/{int(res['id'])}?v={int(n['level'])}" if WEBAPP_URL else
@@ -9739,6 +10756,114 @@ async def cb_enter_admin(cb: CallbackQuery):
 
 def reply_enter_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[btn("ENTER", "enter:menu")]])
+
+
+@dp.message(Command("card"))
+async def cmd_card(message: Message):
+    d = card_get(message.from_user.id)
+    if d["owned"]:
+        return await message.reply(box("КАРТА БАЛАНСА", "Карта уже в профиле веб-приложения.",
+                                       "Можно менять цвет и ставить свои NFT."))
+    await message.reply(
+        box("КАРТА БАЛАНСА", "Уникальная NFT-карта в профиле: свой цвет, свои NFT, перетаскивание.",
+            f"Цена: <b>{fmt(CARD_PRICE_COINS)}</b> RCOIN или <b>{CARD_PRICE_STARS}</b> Stars."),
+        reply_markup=kb([btn("Купить за RCOIN", "card:buy:coins", "diamond")],
+                        [btn("Купить за Stars", "card:buy:stars", "nft")]))
+
+
+@dp.callback_query(F.data == "card:buy:coins")
+async def cb_card_coins(cb: CallbackQuery):
+    res = card_buy_coins(cb.from_user.id)
+    await ans(cb, "Карта твоя — открой профиль" if res.get("ok") else (res.get("err") or "Не вышло"), True)
+
+
+@dp.callback_query(F.data == "card:buy:stars")
+async def cb_card_stars(cb: CallbackQuery):
+    try:
+        await bot.send_invoice(chat_id=cb.from_user.id, title="Карта баланса RUBIN",
+                               description="Уникальная NFT-карта в профиле", payload="card:1",
+                               currency="XTR", prices=[LabeledPrice(label="Карта баланса", amount=CARD_PRICE_STARS)])
+        await ans(cb)
+    except Exception:
+        log.exception("card invoice")
+        await ans(cb, "Оплата Stars недоступна", True)
+
+
+@dp.message(Command("nftgive"))
+async def cmd_nftgive(message: Message, command: CommandObject):
+    if not is_admin(message.from_user.id):
+        return await message.reply("⛔ Только админ.")
+    raw = (command.args or "").strip()
+    if "|" not in raw:
+        return await message.reply("Формат: /nftgive 12 Космический | Abyss Violet")
+    left, bg = raw.split("|", 1)
+    bg = bg.strip()
+    bits = left.split()
+    if not bits or not bits[0].isdigit():
+        return await message.reply("Первым идёт номер NFT.")
+    nid = int(bits[0])
+    model = " ".join(bits[1:]).strip()
+    models = [m[0] for m in MODELS]
+    bgs = [p[0] for p in FINAL_PALETTES]
+    if model not in models:
+        return await message.reply("Модель не найдена. Примеры: " + ", ".join(models[:6]))
+    if bg not in bgs:
+        return await message.reply("Фон не найден. Примеры: " + ", ".join(bgs[:6]))
+    if not q("SELECT 1 FROM nft_items WHERE id=?", (nid,), one=True):
+        return await message.reply("Такого NFT нет.")
+    x("UPDATE nft_items SET model=?, background=? WHERE id=?", (model, bg, nid))
+    make_nft_image(nid)
+    await message.reply(box(f"NFT #{nid}", f"Модель: <b>{esc(model)}</b>", f"Фон: <b>{esc(bg)}</b>"))
+
+
+@dp.message(Command("nftphoto"))
+async def cmd_nftphoto(message: Message, command: CommandObject):
+    if not is_admin(message.from_user.id):
+        return await message.reply("⛔ Только админ.")
+    src = message.reply_to_message
+    if not src or not src.photo:
+        return await message.reply("Ответь на фото командой /nftphoto 12 — фото станет картинкой NFT #12.")
+    try:
+        nid = int((command.args or "").strip())
+    except ValueError:
+        return await message.reply("Укажи номер: /nftphoto 12")
+    if not q("SELECT 1 FROM nft_items WHERE id=?", (nid,), one=True):
+        return await message.reply("Такого NFT нет.")
+    try:
+        buf = await bot.download(src.photo[-1])
+        im = Image.open(buf).convert("RGB")
+        im.thumbnail((900, 900))
+        out = io.BytesIO()
+        im.save(out, "PNG", optimize=True)
+        kv_set(f"nftpng:{nid}", base64.b64encode(out.getvalue()).decode())
+        kv_set(f"nftcustom:{nid}", "1")
+    except Exception:
+        log.exception("nftphoto")
+        return await message.reply("Не смог обработать фото.")
+    await message.reply(box(f"NFT #{nid}", "Своё фото прикреплено — апгрейд его не перерисует."))
+
+
+@dp.message(Command("redogen"))
+async def cmd_redogen(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return await message.reply("⛔ Только владелец.")
+    if redo_edition_left() <= 0:
+        return await message.reply("Тираж Redo распродан: 500/500")
+    kv_set("redo:used", str(REDO_EDITION - redo_edition_left() + 1))
+    n = market_admin_create(f"Redo #{REDO_EDITION - redo_edition_left() + 1}", "Космический",
+                            "Abyss Violet", "epic", OWNER_ID)
+    x("UPDATE nft_items SET level=3 WHERE id=?", (n["id"],))
+    make_nft_image(n["id"])
+    await message.reply(box(f"Redo #{n['id']}", "Сгенерирован для владельца бесплатно.",
+                            f"Осталось в тираже: {redo_edition_left()}"))
+
+
+# FIXSET_V9 ловит только настоящие опечатки, иначе съедает /mafia, /bunker, /enter
+@dp.message(F.text.startswith("/"))
+async def unknown_command(message: Message, state: FSMContext):
+    await state.clear()
+    cmd = (message.text or "").split()[0]
+    await message.reply(f"Команда <code>{esc(cmd)}</code> не найдена.\n\nОткрой /start или /menu, список — <code>помощь</code>.")
 
 
 async def main():
@@ -11675,7 +12800,16 @@ def svg_nft_art(nft_id: int, title: str = "", model: str = "", background: str =
                  f'<feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#000" flood-opacity="0.85"/></filter>')
     parts.append('</defs>')
     parts.append(f'<g clip-path="url(#{uid}clip)">')
-    parts.append(f'<rect width="{w}" height="{h}" fill="url(#{uid}bg)"/>')
+    if lvl <= 1:
+        parts.append(f'<rect width="{w}" height="{h}" fill="#ffffff"/>')
+    else:
+        parts.append(f'<rect width="{w}" height="{h}" fill="url(#{uid}bg)"/>')
+        dots = []
+        for _ in range(26 + lvl * 10):
+            dx, dy = rnd.randint(16, w - 16), rnd.randint(150, h - 130)
+            dots.append(f'<circle cx="{dx}" cy="{dy}" r="{rnd.choice((2, 3, 4, 6))}" '
+                        f'fill="#ffffff" opacity="{0.05 + lvl * 0.012:.2f}"/>')
+        parts.append("<g>" + "".join(dots) + "</g>")
     parts.append(f'<rect width="{w}" height="{h}" fill="rgb({top[0]},{top[1]},{top[2]})" opacity="0.25"/>')
 
     # Порядок слоёв строго аддитивен: новый уровень только дописывает в конец.
@@ -12142,6 +13276,8 @@ def png_nft(seed: int, title: str, photo: str = "", model: str = "",
 
 def make_nft_image(nid: int) -> Optional[bytes]:
     """Рисует карточку NFT и кладёт PNG в kv, чтобы она пережила рестарт."""
+    if kv_get(f"nftcustom:{int(nid)}"):
+        return None  # админ прикрепил своё фото — не перерисовываем
     r = q("SELECT id,name,photo,model,background,rarity,level FROM nft_items WHERE id=?", (int(nid),), one=True)
     if not r:
         return None
