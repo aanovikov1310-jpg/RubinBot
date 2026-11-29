@@ -875,14 +875,40 @@ def normalize_balances() -> int:
     return moved
 
 
-def spend(uid: int, n: int, col: str = "balance_coin") -> bool:
-    n = int(n)
-    if n <= 0 or col not in ("balance_coin", "balance_point", "stars_balance"):
-        return False
+def _spend_main(uid: int, n: int, col: str) -> bool:
     ok = x(f"UPDATE users SET {col}={col}-? WHERE user_id=? AND {col}>=?", (n, uid, n))[0] == 1
     if ok and col == "balance_coin":
         ledger_add(uid, -n, "списание")
     return ok
+
+
+def spend(uid: int, n: int, col: str = "balance_coin", use_card: bool = True) -> bool:
+    """Списание RCOIN. Если карта прикреплена к балансу — сначала платим с неё."""
+    n = int(n)
+    if n <= 0 or col not in ("balance_coin", "balance_point", "stars_balance"):
+        return False
+    if col != "balance_coin" or not use_card:
+        return _spend_main(uid, n, col)
+    d = card_get(uid)
+    if not (d.get("owned") and d.get("linked")):
+        return _spend_main(uid, n, col)
+    keeper = int(d.get("keeper") or 0)
+    row = q("SELECT balance_coin FROM users WHERE user_id=?", (uid,), one=True)
+    main = int(row["balance_coin"] or 0) if row else 0
+    if keeper + main < n:
+        return False
+    from_card = min(keeper, n)
+    if from_card:
+        d["keeper"] = keeper - from_card
+        card_save(uid, d)
+        ledger_add(uid, -from_card, "списание с карты")
+    rest = n - from_card
+    if rest and not _spend_main(uid, rest, col):
+        d2 = card_get(uid)
+        d2["keeper"] = int(d2.get("keeper") or 0) + from_card
+        card_save(uid, d2)
+        return False
+    return True
 
 
 def treasury_get() -> int:
@@ -4215,7 +4241,7 @@ def nft_public(n: dict, ver: int = 0) -> dict:
             "rarity_key": rar,
             "value": nft_value(n),
             "upgrade_cost": nft_upgrade_cost(n),
-            "url": f"/nft/{n['id']}?v={ver or level}",
+            "url": "/redu",
             "in_balance": False, "in_profile": False}
 
 
@@ -7530,7 +7556,7 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
   animation:cardShine 5.5s ease-in-out infinite}
 .bcNum{position:absolute;right:16px;bottom:14px;color:rgba(255,255,255,.9);font:800 11px/1 inherit;
   letter-spacing:.16em;text-shadow:0 1px 8px rgba(0,0,0,.4)}
-.cardNft{mix-blend-mode:screen}
+.cardNft{mix-blend-mode:normal}
 .bcDot.lock{opacity:.45;position:relative}
 .bcDot.lock:after{content:"";position:absolute;inset:7px;border-radius:50%;background:rgba(0,0,0,.55)}
 .mkArt img{width:100%;height:100%;object-fit:cover;border-radius:18px;display:block}
@@ -7978,6 +8004,14 @@ function keeperTop(add){
     cardLoad(); toast(add?'Карта пополнена':'Снято на баланс');
   });
 }
+function cardLink(){
+  if(!CARD || !CARD.owned) return;
+  api('card_link', {}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    CARD=j.card; cardRender();
+    toast(j.linked?'Карта прикреплена к балансу':'Карта откреплена');
+  });
+}
 var MK=null;
 function marketLoad(){
   var box=document.getElementById('mkBox'); if(!box) return;
@@ -8014,10 +8048,13 @@ function cardNumAnim(el, uid){
   requestAnimationFrame(step);
 }
 function cardBuyColor(c){
+  if(!CARD) return;
+  var nm=(CARD.color_names||{})[c]||c, pr=(CARD.color_prices||{})[c]||0;
+  if(pr>0 && !confirm('Открыть скин «'+nm+'» за '+fmt(pr)+' RCOIN?')) return;
   api('card_color', {color:c}).then(function(j){
     if(!j.ok){ toast(j.err||'Не вышло'); return; }
     CARD=j.card; if(CARD && !CARD.colors){ CARD.colors=[]; }
-    cardLoad(); toast('Цвет открыт');
+    cardLoad(); toast('Скин открыт');
   });
 }
 var CARD=null;
@@ -8054,14 +8091,18 @@ function cardRender(){
     return;
   }
   var stickers=(CARD.nfts||[]).map(function(n,i){
-    return '<img class="cardNft" data-i="'+i+'" src="/nft/'+n.id+'" style="left:'+n.x+'%;top:'+n.y+'%" draggable="false" alt="">';
+    return '<img class="cardNft" data-i="'+i+'" src="/redu" style="left:'+n.x+'%;top:'+n.y+'%" draggable="false" alt="">';
   }).join('');
   var owned=CARD.colors||[];
   var all=CARD.all_colors||[];
   var prices=CARD.color_prices||{};
+  var names=CARD.color_names||{};
   var dots=all.map(function(c){
     var has=owned.indexOf(c)>=0;
-    return '<button class="bcDot'+(has?'':' lock')+'" style="background:'+c+'" onclick="'+(has?("cardColor('"+c+"')"):("cardBuyColor('"+c+"')"))+'"></button>';
+    var nm=names[c]||c;
+    var pr=prices[c]||0;
+    var tip=has?(nm):(nm+' · '+fmt(pr)+' RCOIN');
+    return '<button class="bcDot'+(has?'':' lock')+'" title="'+safe(tip)+'" style="background:'+c+'" onclick="'+(has?("cardColor('"+c+"')"):("cardBuyColor('"+c+"')"))+'"></button>';
   }).join('');
   box.innerHTML='<div class="cardHead"><b>Rubin Keeper</b>'
     +'<button class="mini" onclick="cardAdd()">+ NFT</button></div>'
@@ -8070,14 +8111,17 @@ function cardRender(){
     +'<div class="bcChip"></div>'
     +'<div class="bcName">'+((ME&&ME.name)||'Игрок')+'</div>'
     +'<div class="bcNum" id="bcNum"></div>'+stickers+'</div>'
-    +'<div class="bcColors">'+dots+'</div>';
+    +'<div class="bcColors">'+dots+'</div>'
+    +'<p class="tiny">Скин: <b>'+(names[CARD.color]||'Синий')+'</b> · нажми на замок, чтобы купить</p>';
   var kb=document.getElementById('keeperBox');
   if(kb){
-    kb.innerHTML='<div class="cardHead"><b>Баланс карты</b><span class="chip">'+fmt(CARD.keeper||0)+' RCOIN</span></div>'
+    var linked=!!CARD.linked;
+    kb.innerHTML='<div class="cardHead"><b>Баланс карты</b><span class="chip'+(linked?' ok':'')+'">'+fmt(CARD.keeper||0)+' RCOIN</span></div>'
       +'<div class="betrow"><input id="kpAmt" type="number" inputmode="numeric" min="1" step="1000" placeholder="Сумма">'
       +'<button class="mini" onclick="keeperTop(1)">Пополнить</button>'
       +'<button class="mini" onclick="keeperTop(0)">Снять</button></div>'
-      +'<p class="tiny">С карты можно платить за Redo — как и с основного баланса.</p>';
+      +'<div class="rowz"><button class="btn ghost" onclick="cardLink()">'+(linked?'Открепить от баланса':'Прикрепить к балансу')+'</button></div>'
+      +'<p class="tiny">'+(linked?'Карта прикреплена: все покупки списываются с неё, остаток — с основного баланса.':'Прикрепи карту — и все покупки будут проходить через неё.')+'</p>';
   }
   cardBind();
   cardNumAnim(document.getElementById('bcNum'), CARD.uid||0);
@@ -8095,7 +8139,7 @@ function cardAdd(){
     var h='<div class="h"><h2>Добавить NFT</h2><button class="mini" onclick="closeModal()">Закрыть</button></div>'
       +'<div class="pickgrid">';
     items.forEach(function(it){
-      h+='<div class="pick" onclick="cardPlace('+it.id+')"><img src="/nft/'+it.id+'" alt=""><b>'+safe(it.name)+'</b></div>';
+      h+='<div class="pick" onclick="cardPlace('+it.id+')"><img src="/redu" alt=""><b>'+safe(it.name)+'</b></div>';
     });
     showSheet(h+'</div>');
   });
@@ -9429,8 +9473,16 @@ def api_mafia(u, body):
 # ============ RUBIN KEEPER ============
 CARD_PRICE_COINS = 1_500_000_000
 CARD_PRICE_STARS = 150
-CARD_COLORS = ["#3b82f6", "#7c5cff", "#0f172a"]
-CARD_COLOR_PRICES = {"#3b82f6": 0, "#7c5cff": 400_000_000, "#0f172a": 700_000_000}
+CARD_COLORS = ["#3b82f6", "#7c5cff", "#0f172a", "#ff5470", "#22d3a6", "#f5b301",
+               "#000000", "#0b0b10", "#1f1f27", "#e5e7eb"]
+CARD_COLOR_NAMES = {"#3b82f6": "Синий", "#7c5cff": "Фиолет", "#0f172a": "Обсидиан",
+                    "#ff5470": "Рубин", "#22d3a6": "Изумруд", "#f5b301": "Золото",
+                    "#000000": "Блек", "#0b0b10": "Чёрный", "#1f1f27": "Графит",
+                    "#e5e7eb": "Платина"}
+CARD_COLOR_PRICES = {"#3b82f6": 0, "#7c5cff": 400_000_000, "#0f172a": 700_000_000,
+                     "#ff5470": 300_000_000, "#22d3a6": 300_000_000, "#f5b301": 900_000_000,
+                     "#000000": 1_200_000_000, "#0b0b10": 900_000_000,
+                     "#1f1f27": 500_000_000, "#e5e7eb": 1_500_000_000}
 
 
 def card_key(uid: int) -> str:
@@ -9446,6 +9498,7 @@ def card_get(uid: int) -> dict:
     d.setdefault("owned", False)
     d.setdefault("color", CARD_COLORS[0])
     d.setdefault("colors", [CARD_COLORS[0]])
+    d.setdefault("linked", False)
     d.setdefault("nfts", [])
     return d
 
@@ -9503,8 +9556,19 @@ def api_card_state(u, body):
     d = card_get(u["user_id"])
     d.update({"ok": True, "keeper": int(d.get("keeper") or 0),
               "price_coins": CARD_PRICE_COINS, "price_stars": CARD_PRICE_STARS,
-              "all_colors": CARD_COLORS, "color_prices": CARD_COLOR_PRICES, "uid": u["user_id"]})
+              "all_colors": CARD_COLORS, "color_prices": CARD_COLOR_PRICES,
+              "color_names": CARD_COLOR_NAMES, "uid": u["user_id"]})
     return d
+
+
+def api_card_link(u, body):
+    uid = u["user_id"]
+    d = card_get(uid)
+    if not d.get("owned"):
+        return w_err("Сначала купи карту")
+    d["linked"] = not bool(d.get("linked"))
+    card_save(uid, d)
+    return {"ok": True, "card": d, "linked": d["linked"]}
 
 
 def api_card_buy_color(u, body):
@@ -9547,7 +9611,7 @@ def api_card_topup(u, body):
         return w_err("Введи сумму")
     if amt < 1:
         return w_err("Сумма должна быть больше нуля")
-    if not spend(uid, amt):
+    if not spend(uid, amt, use_card=False):
         return w_err("Недостаточно RCOIN на основном балансе")
     card_keeper_add(uid, amt)
     d = card_get(uid)
@@ -9759,7 +9823,8 @@ async def start_web():
               "web_coin": api_web_coin, "web_dice": api_web_dice, "web_mines": api_web_mines,
               "card_state": api_card_state, "card_buy": api_card_buy, "card_save": api_card_save,
               "card_color": api_card_buy_color, "market_web": api_market_web, "mafia": api_mafia,
-              "card_topup": api_card_topup, "card_withdraw": api_card_withdraw}
+              "card_topup": api_card_topup, "card_withdraw": api_card_withdraw,
+              "card_link": api_card_link}
     routes.update({"trade_state": api_trade_state, "trade_buy": api_trade_buy,
                    "trade_sell": api_trade_sell, "it_state": api_it_state,
                    "it_task": api_it_task, "nft_state": api_nft_state, "nft_mint": api_nft_mint, "nft_set": api_nft_set,
@@ -10879,7 +10944,8 @@ async def cmd_card(message: Message):
     d = card_get(message.from_user.id)
     if d["owned"]:
         return await message.reply(box("RUBIN KEEPER", "Карта уже в профиле веб-приложения.",
-                                       "Можно менять цвет и ставить свои NFT."))
+                                       "Скины (включая «Блек» и «Чёрный») покупаются там же.",
+                                       "Кнопка «Прикрепить к балансу» — все покупки пойдут с карты."))
     await message.reply(
         box("RUBIN KEEPER", "Уникальная NFT-карта в профиле: свой цвет, свои NFT, перетаскивание.",
             f"Цена: <b>{fmt(CARD_PRICE_COINS)}</b> RCOIN или <b>{CARD_PRICE_STARS}</b> Stars."),
@@ -11235,35 +11301,18 @@ def mono(n: int) -> str:
 
 
 def nft_photo(uid: int, kind: str = "balance"):
-    """Фото NFT для баланса/профиля: только явно выбранное игроком."""
+    """Фото NFT для баланса/профиля: всегда картинка Redo из assets."""
     u = get_user(uid)
     col = "profile_nft_id" if kind == "profile" else "balance_nft_id"
     chosen = int(u.get(col) or 0)
     if not chosen:
         return "", ""
-    r = q("SELECT id,name,photo,model,background,rarity,level FROM nft_items WHERE id=? AND owner_id=?", (chosen, uid), one=True)
+    r = q("SELECT id,name FROM nft_items WHERE id=? AND owner_id=?", (chosen, uid), one=True)
     if not r:
         return "", ""
     cap = f"🖼 #{r['id']} · {r['name']}"
-    image_id = int(r["id"])
-    if kv_get(f"nftpng:{image_id}"):
-        return f"db:{image_id}", cap
-    p = (r["photo"] or "").strip()
-    if p.startswith("http"):
-        return p, cap
-    local = (kv_get(f"nftimg:{image_id}") or "").strip()
-    if local:
-        candidate = Path(local)
-        if not candidate.is_absolute():
-            candidate = NFT_DIR / candidate.name
-        if candidate.exists():
-            return str(candidate), cap
-    try:
-        raw = png_nft(image_id, r["name"], r.get("photo", ""), r.get("model", ""), r.get("background", ""), r.get("rarity", "common"), int(r.get("level", 1)))
-        kv_set(f"nftpng:{image_id}", base64.b64encode(raw).decode("ascii"))
-        return f"db:{image_id}", cap
-    except Exception as e:
-        log.warning("nft_photo regen: %s", e)
+    if _redu_ready():
+        return (f"{WEBAPP_URL}/redu" if WEBAPP_URL else str(REDU_PATH)), cap
     return "", cap
 
 
@@ -13082,44 +13131,29 @@ def fin_png_path(nid: int) -> Optional[Path]:
 
 
 REDU_PATH = Path(__file__).with_name("assets") / "redu.png"
+if not REDU_PATH.is_file():
+    REDU_PATH = Path(__file__).with_name("redu.png")
 
 
 def _redu_ready() -> bool:
     return REDU_PATH.is_file()
 
 
+_REDU_BYTES: Optional[bytes] = None
+
+
 def redu_card_png(level: int = 1) -> bytes:
-    """Redo: маскот из assets/redu.png. Уровень 1 — белый фон, дальше фон и узор."""
-    size = 900
-    lvl = max(1, min(10, int(level or 1)))
-    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    grad = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(grad)
-    for y in range(size):
-        k = y / size
-        d.line([(0, y), (size, y)],
-               fill=(int(30 + 40 * k), int(90 + 60 * k), int(210 - 40 * k), 255))
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((10, 10, size - 10, size - 10), radius=64, fill=255)
-    canvas.paste(grad, (0, 0), mask)
-    if lvl >= 2:
-        d = ImageDraw.Draw(canvas)
-        for _ in range(40 + lvl * 10):
-            x, y = random.randint(30, size - 30), random.randint(120, size - 110)
-            r = random.choice((2, 3, 4, 6))
-            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, 26 + lvl * 4))
-    im = Image.open(REDU_PATH).convert("RGBA")
-    im.thumbnail((740, 740))
-    px = im.load()
-    for yy in range(im.height):
-        for xx in range(im.width):
-            r_, g_, b_, a_ = px[xx, yy]
-            if r_ > 242 and g_ > 242 and b_ > 242:
-                px[xx, yy] = (r_, g_, b_, 0)
-    canvas.alpha_composite(im, ((size - im.width) // 2, (size - im.height) // 2))
-    out = io.BytesIO()
-    canvas.convert("RGB").save(out, "PNG", optimize=True)
-    return out.getvalue()
+    """Только фото Redo: отдаём файл как есть, без генерации и без фона.
+
+    level оставлен для совместимости вызовов; картинка не зависит от уровня.
+    """
+    global _REDU_BYTES
+    if _REDU_BYTES is None:
+        try:
+            _REDU_BYTES = REDU_PATH.read_bytes()
+        except OSError:
+            _REDU_BYTES = b""
+    return _REDU_BYTES
 
 
 def wipe_non_redo_v1():
@@ -13433,47 +13467,13 @@ def _nft_gmines_card(seed: int, title: str, model: str, background: str, rarity:
 
 def png_nft(seed: int, title: str, photo: str = "", model: str = "",
             background: str = "", rarity: str = "common", level: int = 1) -> bytes:
-    """NFT в стиле примеров: цветной фон, водяные знаки, бренд и номер."""
-    if str(title or "").strip().lower().startswith("redo") and _redu_ready():
-        return redu_card_png(level)  # именно маскот Redo
-    if photo == "blank":
-        return _nft_gmines_card(seed, title, model, background, rarity, level, sealed=True)
-    if photo == "photo":
-        fp = NFT_DIR / f"photo_{seed}.png"
-        if fp.is_file():
-            try:
-                return _nft_photo_card(fp.read_bytes(), title, rarity, seed)
-            except Exception:
-                log.exception("photo nft card")
-    if photo and (NFT_DIR / str(photo)).is_file():
-        try:
-            return _nft_photo_card((NFT_DIR / str(photo)).read_bytes(), title, rarity, seed)
-        except Exception:
-            log.exception("photo nft card")
-    if _nft_kind(photo, title) == "rollix":
-        art = _nft_watch_art()
-        if art is not None:
-            return _nft_gmines_card(seed, title, model, background, rarity, level,
-                                    sealed=level <= 1, art=art)
-    return _nft_gmines_card(seed, title, model, background, rarity, level, sealed=level <= 1)
+    """Любой NFT показывается одной картинкой Redo — без рисования и генерации."""
+    return redu_card_png(level)
 
 
 def make_nft_image(nid: int) -> Optional[bytes]:
-    """Рисует карточку NFT и кладёт PNG в kv, чтобы она пережила рестарт."""
-    if kv_get(f"nftcustom:{int(nid)}"):
-        return None  # админ прикрепил своё фото — не перерисовываем
-    r = q("SELECT id,name,photo,model,background,rarity,level FROM nft_items WHERE id=?", (int(nid),), one=True)
-    if not r:
-        return None
-    try:
-        raw = png_nft(int(r["id"]), r["name"], r.get("photo") or "", r.get("model") or "",
-                      r.get("background") or "", r.get("rarity") or "common", int(r.get("level") or 1))
-        kv_set(f"nftpng:{nid}", base64.b64encode(raw).decode("ascii"))
-        kv_set(f"nftsvg:{nid}", "")
-        return raw
-    except Exception:
-        log.exception("make_nft_image %s", nid)
-        return None
+    """Генерация отключена: у всех NFT одна картинка Redo."""
+    return None
 
 
 def migrate_nft_art() -> int:
@@ -14670,11 +14670,11 @@ async def mining_fan_asset(request: web.Request):
 
 
 async def redu_asset(request: web.Request):
-    """Превью Redo: маскот на синей закруглённой карте."""
+    """Фото Redo из assets/redu.png, отдаётся как есть."""
     if not _redu_ready():
         raise web.HTTPNotFound()
     return web.Response(body=redu_card_png(1), content_type="image/png",
-                        headers={"Cache-Control": "public, max-age=600"})
+                        headers={"Cache-Control": "public, max-age=604800, immutable"})
 
 
 async def logo_asset(request: web.Request):
@@ -14721,54 +14721,11 @@ async def banner_asset(request: web.Request):
 
 
 async def nft_asset(request: web.Request):
-    try:
-        nid = int(request.match_info["nid"])
-        row = q("SELECT id,photo,name,model,background,rarity,level FROM nft_items WHERE id=?", (nid,), one=True)
-        if not row:
-            raise web.HTTPNotFound()
-        if str(row["name"] or "").lower().startswith("redo") and _redu_ready():
-            return web.Response(body=redu_card_png(int(row["level"] or 1)), content_type="image/png",
-                                headers={"Cache-Control": "no-cache"})
-        if request.query.get("fmt") == "svg":
-            if str(row["name"] or "").lower().startswith("redo") and _redu_ready():
-                data = base64.b64encode(redu_card_png(int(row["level"] or 1))).decode()
-                return web.Response(
-                    text='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 900">'
-                         f'<image width="900" height="900" href="data:image/png;base64,{data}"/></svg>',
-                    content_type="image/svg+xml", headers={"Cache-Control": "no-cache"})
-            return web.Response(text=nft_svg_for_web(nid, row), content_type="image/svg+xml",
-                                headers={"Cache-Control": "public, max-age=300"})
-        png_data = kv_get(f"nftpng:{nid}")
-        if png_data:
-            try:
-                raw_png = base64.b64decode(png_data, validate=True)
-                return web.Response(body=raw_png, content_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
-            except Exception:
-                log.warning("NFT PNG повреждён: %s", nid)
-        svg = kv_get(f"nftsvg:{nid}")
-        if svg:
-            return web.Response(text=svg, content_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
-        filename = (kv_get(f"nftimg:{nid}") or row["photo"] or "").strip()
-        path = Path(filename)
-        if not path.is_absolute():
-            path = NFT_DIR / path.name
-        if path.exists() and path.parent.resolve() == NFT_DIR.resolve():
-            return web.FileResponse(path, headers={"Cache-Control": "public, max-age=3600"})
-        try:
-            raw = png_nft(nid, row["name"], row.get("photo", ""), row.get("model", ""), row.get("background", ""), row.get("rarity", "common"), int(row.get("level", 1)))
-            kv_set(f"nftpng:{nid}", base64.b64encode(raw).decode("ascii"))
-            return web.Response(body=raw, content_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
-        except Exception as e:
-            log.warning("NFT regen png %s: %s", nid, e)
-        try:
-            svg = svg_nft(nid, row["name"])
-            kv_set(f"nftsvg:{nid}", svg)
-            return web.Response(text=svg, content_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
-        except Exception as e:
-            log.warning("NFT regen svg %s: %s", nid, e)
-            raise web.HTTPNotFound()
-    except (ValueError, TypeError):
-        raise web.HTTPNotFound()
+    """Все NFT отдают одну картинку Redo. Генерации и тяжёлого PIL здесь нет."""
+    if _redu_ready():
+        return web.Response(body=redu_card_png(1), content_type="image/png",
+                            headers={"Cache-Control": "public, max-age=604800"})
+    raise web.HTTPNotFound()
 
 async def archive_asset(request: web.Request):
     """Превью лота NFT-архива: рисуется кодом, файлов не требует."""
@@ -15339,7 +15296,8 @@ def api_mining_collect(u, body):
 
 # ---------------------------- NFT ИЗ ФОТО (владелец) ----------------------------
 def _nft_photo_card(raw: bytes, title: str, rarity: str, seed: int = 0, level: int = 2) -> bytes:
-    """Карточка NFT из загруженного фото: размытый фон + фото по центру + рамка."""
+    """Фото-карточки отключены: любое NFT — Redo."""
+    return redu_card_png(level)
     w, h = 1280, 720
     accent = NFT_RARITY_COLOR.get(rarity, (200, 190, 255))
     src = Image.open(io.BytesIO(raw)).convert("RGB")
