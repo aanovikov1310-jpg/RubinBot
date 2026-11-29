@@ -76,7 +76,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 # Render: папку монтируют в /var/data (или задают DATA_DIR/DB_DIR). Тогда база лежит в ней,
 # иначе в каталоге приложения остаётся data/ — так файл не теряется при рестартах.
 def _pick_db_file() -> str:
-    explicit = os.getenv("DB_FILE", "rubin.db").strip()
+    explicit = os.getenv("DB_FILE", "").strip()
     if explicit:
         return explicit
     candidates = []
@@ -3884,7 +3884,7 @@ async def on_paid(message: Message):
         return
     if payload.startswith("card:"):
         card_grant(uid)
-        await message.reply(box("КАРТА БАЛАНСА", "Карта куплена — открой профиль веб-приложения."))
+        await message.reply(box("RUBIN KEEPER", "Карта куплена — открой профиль веб-приложения."))
         return
     coins = sp.total_amount * DONATE_RATE
     over = add_coin(uid, coins)
@@ -7491,7 +7491,7 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 #coinDial .core{inset:31%}
 #coinDial .core .pct{font-size:clamp(18px,6vw,26px)}
 
-/* ---- V11: карта баланса и мини-игры ---- */
+/* ---- V11: Rubin Keeper и мини-игры ---- */
 .bcard{position:relative;margin-top:10px;border-radius:22px;aspect-ratio:1.62;overflow:hidden;
   background:linear-gradient(150deg,color-mix(in srgb,var(--cc) 86%,#fff 8%),color-mix(in srgb,var(--cc) 58%,#000 36%));
   box-shadow:0 18px 44px color-mix(in srgb,var(--cc) 32%,transparent),inset 0 1px 0 rgba(255,255,255,.45);
@@ -7520,6 +7520,8 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 .mkArt svg{width:34px;height:34px}
 .mkInfo{flex:1;min-width:0}
 .mkPrice{margin-top:4px;font:900 16px/1.2 inherit;color:#fff}
+.bcard.dragging{animation:none!important;transition:none;cursor:grabbing}
+.bcard{transition:transform .25s cubic-bezier(.2,.8,.2,1)}
 @keyframes cardFloat{0%,100%{transform:translateY(0) rotate(-.5deg)}50%{transform:translateY(-7px) rotate(.4deg)}}
 @keyframes cardShine{0%,68%{transform:translateX(-80%)}100%{transform:translateX(80%)}}
 .bcard{animation:cardFloat 6s ease-in-out infinite}
@@ -7531,6 +7533,7 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 .cardNft{mix-blend-mode:screen}
 .bcDot.lock{opacity:.45;position:relative}
 .bcDot.lock:after{content:"";position:absolute;inset:7px;border-radius:50%;background:rgba(0,0,0,.55)}
+.mkArt img{width:100%;height:100%;object-fit:cover;border-radius:18px;display:block}
 </style>
 </head>
 <body>
@@ -7846,7 +7849,7 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
     </div>
   </section>
 <section id="profile" class="page">
-    <div class="glass pad" id="cardWrap" style="margin-bottom:12px"><div class="sub">Карта баланса…</div></div>
+    <div class="glass pad" id="cardWrap" style="margin-bottom:12px"><div class="sub">Rubin Keeper…</div></div>
     <div class="glass hi pad">
       <div style="display:flex;gap:12px;align-items:center">
         <div class="ava" id="pAva" style="width:60px;height:60px;border-radius:19px;font-size:21px">?</div>
@@ -7970,7 +7973,7 @@ function marketLoad(){
   api('market_web', {}).then(function(j){
     if(!j.ok){ box.innerHTML='<p class="sub">Маркет недоступен</p>'; return; }
     MK=j;
-    box.innerHTML='<div class="mkCard"><div class="mkArt"><svg><use href="#i-cards"/></svg></div>'
+    box.innerHTML='<div class="mkCard"><div class="mkArt"><img src="/redu" alt="Redo"></div>'
       +'<div class="mkInfo"><b>Redo</b><div class="sub">Свой номер, фон и модель</div>'
       +'<div class="mkPrice">'+fmt(j.price)+' RCOIN</div></div></div>'
       +'<div class="rowz"><button class="btn" onclick="marketBuy()">Купить Redo</button></div>'
@@ -8032,7 +8035,7 @@ function cardRender(){
   var box=document.getElementById('cardWrap'); if(!box) return;
   if(!CARD){ box.innerHTML='<div class="sub">Загрузка карты…</div>'; return; }
   if(!CARD.owned){
-    box.innerHTML='<div class="cardHead"><b>Карта баланса</b><span class="chip">NFT</span></div>'
+    box.innerHTML='<div class="cardHead"><b>Rubin Keeper</b><span class="chip">NFT</span></div>'
       +'<p class="sub" style="margin:6px 0 0">Уникальная карта в профиле: свой цвет, свои NFT, перетаскивание.</p>'
       +'<div class="rowz"><button class="btn" onclick="cardBuy()">Купить за '+fmt(CARD.price_coins)+' RCOIN</button></div>'
       +'<p class="tiny">Или '+CARD.price_stars+' Stars — кнопка в боте: /card</p>';
@@ -8048,7 +8051,7 @@ function cardRender(){
     var has=owned.indexOf(c)>=0;
     return '<button class="bcDot'+(has?'':' lock')+'" style="background:'+c+'" onclick="'+(has?("cardColor('"+c+"')"):("cardBuyColor('"+c+"')"))+'"></button>';
   }).join('');
-  box.innerHTML='<div class="cardHead"><b>Карта баланса</b>'
+  box.innerHTML='<div class="cardHead"><b>Rubin Keeper</b>'
     +'<button class="mini" onclick="cardAdd()">+ NFT</button></div>'
     +'<div class="bcard" id="bcard" style="--cc:'+CARD.color+'">'
     +'<div class="bcTop"><svg class="i sm"><use href="#i-diamond"/></svg><b>'+(ME?fmt(ME.balance):'0')+'</b><span>RCOIN</span></div>'
@@ -8085,6 +8088,17 @@ function cardPlace(id){
 }
 function cardBind(){
   var card=document.getElementById('bcard'); if(!card) return;
+  function tilt(e){
+    var r=card.getBoundingClientRect();
+    var dx=(e.clientX-r.left)/r.width-0.5, dy=(e.clientY-r.top)/r.height-0.5;
+    card.style.transform='perspective(760px) rotateY('+(dx*20).toFixed(2)+'deg) rotateX('+(-dy*20).toFixed(2)+'deg) scale(1.02)';
+  }
+  function untilt(){ card.style.transform=''; card.classList.remove('dragging'); }
+  card.addEventListener('pointerdown', function(e){ card.classList.add('dragging'); tilt(e); });
+  card.addEventListener('pointermove', function(e){ if(card.classList.contains('dragging')) tilt(e); });
+  card.addEventListener('pointerup', untilt);
+  card.addEventListener('pointercancel', untilt);
+  card.addEventListener('pointerleave', function(){ if(!card.classList.contains('dragging')) untilt(); });
   Array.prototype.forEach.call(card.querySelectorAll('.cardNft'), function(el){
     el.addEventListener('pointerdown', function(ev){
       ev.preventDefault();
@@ -9392,7 +9406,7 @@ def api_mafia(u, body):
     return mf_view(room, uid)
 
 
-# ============ КАРТА БАЛАНСА ============
+# ============ RUBIN KEEPER ============
 CARD_PRICE_COINS = 1_500_000_000
 CARD_PRICE_STARS = 150
 CARD_COLORS = ["#3b82f6", "#7c5cff", "#0f172a"]
@@ -9652,6 +9666,7 @@ async def start_web():
     app.router.add_get("/archive/{aid}", archive_asset)
     app.router.add_get("/banner", banner_asset)
     app.router.add_get("/logo", logo_asset)
+    app.router.add_get("/redu", redu_asset)
     app.router.add_get("/wall", wall_asset)
     app.router.add_get("/fan", mining_fan_asset)
     app.router.add_get("/emoji/{eid}", emoji_asset)
@@ -10758,14 +10773,15 @@ def reply_enter_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[btn("ENTER", "enter:menu")]])
 
 
+@dp.message(Command("keeper"))
 @dp.message(Command("card"))
 async def cmd_card(message: Message):
     d = card_get(message.from_user.id)
     if d["owned"]:
-        return await message.reply(box("КАРТА БАЛАНСА", "Карта уже в профиле веб-приложения.",
+        return await message.reply(box("RUBIN KEEPER", "Карта уже в профиле веб-приложения.",
                                        "Можно менять цвет и ставить свои NFT."))
     await message.reply(
-        box("КАРТА БАЛАНСА", "Уникальная NFT-карта в профиле: свой цвет, свои NFT, перетаскивание.",
+        box("RUBIN KEEPER", "Уникальная NFT-карта в профиле: свой цвет, свои NFT, перетаскивание.",
             f"Цена: <b>{fmt(CARD_PRICE_COINS)}</b> RCOIN или <b>{CARD_PRICE_STARS}</b> Stars."),
         reply_markup=kb([btn("Купить за RCOIN", "card:buy:coins", "diamond")],
                         [btn("Купить за Stars", "card:buy:stars", "nft")]))
@@ -10780,9 +10796,9 @@ async def cb_card_coins(cb: CallbackQuery):
 @dp.callback_query(F.data == "card:buy:stars")
 async def cb_card_stars(cb: CallbackQuery):
     try:
-        await bot.send_invoice(chat_id=cb.from_user.id, title="Карта баланса RUBIN",
+        await bot.send_invoice(chat_id=cb.from_user.id, title="Rubin Keeper RUBIN",
                                description="Уникальная NFT-карта в профиле", payload="card:1",
-                               currency="XTR", prices=[LabeledPrice(label="Карта баланса", amount=CARD_PRICE_STARS)])
+                               currency="XTR", prices=[LabeledPrice(label="Rubin Keeper", amount=CARD_PRICE_STARS)])
         await ans(cb)
     except Exception:
         log.exception("card invoice")
@@ -14538,6 +14554,14 @@ async def mining_fan_asset(request: web.Request):
                         headers={"Cache-Control": "public, max-age=604800"})
 
 
+async def redu_asset(request: web.Request):
+    """Превью Redo: маскот на синей закруглённой карте."""
+    if not _redu_ready():
+        raise web.HTTPNotFound()
+    return web.Response(body=redu_card_png(1), content_type="image/png",
+                        headers={"Cache-Control": "public, max-age=600"})
+
+
 async def logo_asset(request: web.Request):
     """Логотип для шапки веб-приложения: свой файл или нарисованный ромб."""
     if BALANCE_BANNER.exists():
@@ -14587,6 +14611,9 @@ async def nft_asset(request: web.Request):
         row = q("SELECT id,photo,name,model,background,rarity,level FROM nft_items WHERE id=?", (nid,), one=True)
         if not row:
             raise web.HTTPNotFound()
+        if str(row["name"] or "").lower().startswith("redo") and _redu_ready():
+            return web.Response(body=redu_card_png(int(row["level"] or 1)), content_type="image/png",
+                                headers={"Cache-Control": "no-cache"})
         if request.query.get("fmt") == "svg":
             return web.Response(text=nft_svg_for_web(nid, row), content_type="image/svg+xml",
                                 headers={"Cache-Control": "public, max-age=300"})
