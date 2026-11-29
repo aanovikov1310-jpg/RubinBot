@@ -77,7 +77,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 # Render: папку монтируют в /var/data (или задают DATA_DIR/DB_DIR). Тогда база лежит в ней,
 # иначе в каталоге приложения остаётся data/ — так файл не теряется при рестартах.
 def _pick_db_file() -> str:
-    explicit = os.getenv("DB_FILE", "rubin.db").strip()
+    explicit = os.getenv("DB_FILE", "").strip()
     if explicit:
         return explicit
     candidates = []
@@ -523,6 +523,18 @@ def gen_code(n=8, alphabet=string.ascii_uppercase + string.digits) -> str:
     return "".join(random.choices(alphabet, k=n))
 
 
+def next_art_no() -> int:
+    """Номер подарка на бирке: 1..500, хранится в БД."""
+    try:
+        seq = int(kv_get("redo:art_seq") or 0) + 1
+    except (TypeError, ValueError):
+        seq = 1
+    if seq > 500:
+        seq = 1
+    kv_set("redo:art_seq", str(seq))
+    return seq
+
+
 def parse_amount(text, balance: int = 0) -> int:
     t = str(text).strip().lower().replace(",", ".").replace(" ", "")
     if t in ("все", "всё", "вб", "all", "max"):
@@ -707,7 +719,8 @@ EXTRA_COLS = {
     "nft_archive": {"price": "INTEGER DEFAULT 0"},
     "nft_items": {"photo": "TEXT DEFAULT '🎨'", "model": "TEXT DEFAULT 'Стандартный'",
                   "background": "TEXT DEFAULT 'Обычный'", "base_name": "TEXT DEFAULT ''",
-                  "art_no": "INTEGER DEFAULT 0", "art_seed": "INTEGER DEFAULT 0"},
+                  "art_no": "INTEGER DEFAULT 0", "art_seed": "INTEGER DEFAULT 0",
+                  "art_style": "TEXT DEFAULT ''"},
     "gifts": {"expires_at": "INTEGER DEFAULT 0"},
     "treasury_settings": {"daily_enabled": "INTEGER DEFAULT 1", "daily_amount": "INTEGER DEFAULT 100000",
                           "daily_hour": "INTEGER DEFAULT 12"},
@@ -4152,20 +4165,78 @@ BGS = [("Чёрный бархат", 1.0, 30), ("Обсидиан", 1.2, 25), ("
        ("Рубиновый", 2.5, 8), ("Чёрное золото", 3.0, 6), ("Аврора", 2.7, 7),
        ("Космос", 3.5, 5), ("Неон", 2.2, 9), ("Изумруд", 2.4, 7),
        ("Сакура", 2.0, 8), ("Платина", 3.2, 5), ("Кровь", 2.6, 6), ("Золотой", 3.4, 5)]
-PREMIUM_BGS = ["Рубиновый", "Чёрное золото", "Аврора", "Космос", "Неон",
-               "Изумруд", "Сакура", "Платина", "Кровь", "Золотой"]
+REDU_SKINS = {
+    "Жёлтый": {"base": (247, 196, 0), "light": (255, 244, 170), "ink": (42, 30, 0),
+               "patterns": ["gamepad", "dice", "stars"]},
+    "Синий": {"base": (37, 99, 235), "light": (170, 210, 255), "ink": (4, 14, 44),
+              "patterns": ["gamepad", "arrows", "grid"]},
+    "Голубой": {"base": (8, 182, 212), "light": (190, 250, 255), "ink": (2, 30, 40),
+                "patterns": ["snake", "waves", "snow"]},
+    "Красный": {"base": (225, 40, 55), "light": (255, 180, 175), "ink": (40, 0, 4),
+                "patterns": ["snake", "hearts", "rays"]},
+    "Рубиновый": {"base": (190, 18, 70), "light": (255, 170, 195), "ink": (36, 0, 12),
+                  "patterns": ["hearts", "rays", "stars"]},
+    "Зелёный": {"base": (34, 180, 80), "light": (180, 250, 190), "ink": (0, 32, 12),
+                "patterns": ["snake", "hex", "grid"]},
+    "Изумруд": {"base": (16, 170, 130), "light": (160, 255, 220), "ink": (0, 32, 24),
+                "patterns": ["snake", "hex", "stars"]},
+    "Фиолетовый": {"base": (125, 80, 245), "light": (215, 195, 255), "ink": (16, 6, 46),
+                   "patterns": ["stars", "gamepad", "waves"]},
+    "Розовый": {"base": (236, 72, 153), "light": (255, 190, 220), "ink": (44, 4, 24),
+                "patterns": ["hearts", "sakura", "bokeh"]},
+    "Оранжевый": {"base": (249, 115, 22), "light": (255, 205, 150), "ink": (44, 16, 0),
+                  "patterns": ["gamepad", "flames", "rays"]},
+    "Неон": {"base": (0, 220, 160), "light": (180, 255, 230), "ink": (0, 32, 26),
+             "patterns": ["gamepad", "arrows", "waves"]},
+    "Золотой": {"base": (212, 175, 55), "light": (255, 240, 175), "ink": (38, 28, 0),
+                "patterns": ["dice", "stars", "rays"]},
+    "Сакура": {"base": (244, 114, 182), "light": (255, 205, 230), "ink": (46, 8, 28),
+               "patterns": ["sakura", "hearts", "bokeh"]},
+    "Космос": {"base": (76, 29, 149), "light": (180, 150, 255), "ink": (8, 2, 30),
+               "patterns": ["stars", "planet", "waves"]},
+    "Монохром": {"base": (28, 28, 32), "light": (150, 150, 160), "ink": (245, 245, 250),
+                 "patterns": ["grid", "snake", "hearts"]},
+    "Чёрный": {"base": (8, 8, 10), "light": (90, 90, 100), "ink": (255, 255, 255),
+               "patterns": ["stars", "grid", "snake"]},
+    "Белый": {"base": (242, 244, 248), "light": (255, 255, 255), "ink": (20, 24, 34),
+              "patterns": ["grid", "hearts", "dice"]},
+    "Платина": {"base": (176, 186, 204), "light": (245, 250, 255), "ink": (20, 26, 38),
+                "patterns": ["grid", "arrows", "hex"]},
+}
+for _skin, _info in REDU_SKINS.items():
+    if _skin not in [b[0] for b in BGS]:
+        BGS.append((_skin, 1.6 + (len(_skin) % 4) * 0.3, 5))
+PREMIUM_BGS = list(REDU_SKINS.keys())
 
 # 96 моделей Redo из набора стикеров. Файлы: assets/models/redu_001.png ... redu_096.png
 REDU_MODEL_DIR = Path(__file__).with_name("assets") / "models"
 REDU_MODEL_NAMES = [f"Модель {i:02d}" for i in range(1, 97)]
 MODELS += [(name, 1.0 + (i % 5) * 0.2, 4) for i, name in enumerate(REDU_MODEL_NAMES, 1)]
 REDU_EMOJI_IDS = [
-    "5357484338936067193", "5357489638925708967", "5354984642199989478",
-    "5357591130866378484", "5357037743941658495", "5357424965308165495",
-    "5357422216529094360", "5357348154113041802", "5357185507996514670",
-    "5357117260966177004", "5355193386200508339", "5357449231873389897",
-    "5357304113518389852", "5357147613500061768", "5355135163623845977",
-    "5354972581931822192", "5357066988373978215", "5354834614697370508",
+    "5354834614697370508", "5354999700355328385", "5357060696246887711", "5357179559466805651",
+    "5355202994042348498", "5357185507996514670", "5357130373501334469", "5355074411311441982",
+    "5357066988373978215", "5357408081791725176", "5357462640761286161", "5354977246266307030",
+    "5357117260966177004", "5355193386200508339", "5357314442914736629", "5357449231873389897",
+    "5354972581931822192", "5355135163623845977", "5355007246612868899", "5357147613500061768",
+    "5357304113518389852", "5357215783220977731", "5357348154113041802", "5357358994610501513",
+    "5354842697825823547", "5357422216529094360", "5357424965308165495", "5357037743941658495",
+    "5357591330866378484", "5354984642199989478", "5357489638925708967", "5357484338936067193",
+    "5354862944301656985", "5357364251650468111", "5357088471800392514", "5357368142890842005",
+    "5355071288870219294", "5355297126840579915", "5357476681009378918", "5354810824873519469",
+    "5355310883620823603", "5357142674287668944", "5357493856583594991", "5357360115596965491",
+    "5354843814517319083", "5357395415933167642", "5355337349209304017", "5355231748848399404",
+    "5357420704700608533", "5354877031794386781", "5357499843768000398", "5354974398702988113",
+    "5355118129783553944", "5357190378489424962", "5357228779792018279", "5357360630993039726",
+    "5357315366332702191", "5357356902961424530", "5355183937272458467", "5355159108066519323",
+    "5357568898252187506", "5355274578262274203", "5357306896657196269", "5357078309907769935",
+    "5357299333219792895", "5354799537699467044", "5355295086731112474", "5354938003150122369",
+    "5357425145696792629", "5357145672174839311", "5354929533474613482", "5357431850140739332",
+    "5355173547746569036", "5357096542043946319", "5357371226677359435", "5357552186534440157",
+    "5357403348737764921", "5357260528190269777", "5355090543208607701", "5357427705497300637",
+    "5355146566762016319", "5355182266530180836", "5357463924956506653", "5357560815123736451",
+    "5357363057649559745", "5357401132534637173", "5354965585430098170", "5355274926154625762",
+    "5357246878784206513", "5354987949324806311", "5355243388209772918", "5357122170113797209",
+    "5357215723091437300", "5355207331959318355", "5357287178462346359", "5357168246522946724",
 ]
 
 
@@ -4181,12 +4252,17 @@ def model_badge(model: str) -> str:
     if PREMIUM_EMOJI and 1 <= no <= len(REDU_EMOJI_IDS):
         return f'<tg-emoji emoji-id="{REDU_EMOJI_IDS[no - 1]}">🎭</tg-emoji> {esc(name)}'
     return f"🎭 {esc(name)}"
-BG_ALIASES = {"Обычный": "Чёрный бархат", "Морозный": "Обсидиан", "Праздничный": "Дым",
-              "Звёздный": "Нуар", "Северное сияние": "Оникс", "Галактика": "Полночь"}
+BG_ALIASES = {
+    "Обычный": "Чёрный", "Морозный": "Голубой", "Праздничный": "Красный",
+    "Звёздный": "Космос", "Северное сияние": "Изумруд", "Галактика": "Фиолетовый",
+    "Чёрный бархат": "Чёрный", "Обсидиан": "Синий", "Дым": "Монохром",
+    "Нуар": "Красный", "Оникс": "Изумруд", "Полночь": "Фиолетовый",
+    "Кровь": "Красный", "Чёрное золото": "Золотой", "Аврора": "Неон",
+}
 
 
 def bg_label(name: str) -> str:
-    return BG_ALIASES.get(str(name or ""), str(name or "Чёрный бархат"))
+    return BG_ALIASES.get(str(name or ""), str(name or "Чёрный"))
 
 
 def bg_mult(name: str) -> float:
@@ -4278,6 +4354,7 @@ def nft_public(n: dict, ver: int = 0) -> dict:
     return {"id": n["id"], "name": n["name"], "level": level, "art_no": art_no,
             "model": n.get("model") or "Стандартный",
             "background": bg_label(n.get("background")),
+            "art_style": n.get("art_style") or "",
             "rarity": RARITY_NAME.get(rar, "Без редкости"),
             "rarity_key": rar,
             "value": nft_value(n),
@@ -4305,7 +4382,13 @@ def make_nft(owner: int, name: str, rarity: str, photo: str = None, desc: str = 
         photo = next((e for n, e in nft_pool(rarity) if n == name), random.choice(PHOTOS))
     price = price or RARITY_BASE.get(rarity, 50_000)
     model = model or random.choice(REDU_MODEL_NAMES)
-    background = background or random.choices(BGS, weights=[w for _, _, w in BGS])[0][0]
+    background = bg_label(background or random.choices(BGS, weights=[w for _, _, w in BGS])[0][0])
+    if background not in REDU_SKINS:
+        background = random.choice(PREMIUM_BGS)
+    skin = REDU_SKINS[background]
+    art_no = next_art_no()
+    art_style = random.choice(skin["patterns"])
+    art_seed = random.randint(1, 2_000_000_000)
     if nft_id and int(nft_id) > 0:
         nft_id = int(nft_id)
         exists = q("SELECT 1 FROM nft_items WHERE id=?", (nft_id,), one=True)
@@ -4318,11 +4401,16 @@ def make_nft(owner: int, name: str, rarity: str, photo: str = None, desc: str = 
               "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
               (nft_id, owner, name, name, 1, rarity, price, now(), desc, photo, model, background))
             _sync_nft_sequence()
+        x("UPDATE nft_items SET art_no=?, art_style=?, art_seed=? WHERE id=?",
+          (art_no, art_style, art_seed, nft_id))
         for key in ("nftpng", "nftsvg", "nftimg"):
             kv_set(f"{key}:{nft_id}", "")
         return nft_id
-    return x("INSERT INTO nft_items(owner_id,name,base_name,level,rarity,price,created_at,description,photo,model,background) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-             (owner, name, name, 1, rarity, price, now(), desc, photo, model, background))[1]
+    nid = x("INSERT INTO nft_items(owner_id,name,base_name,level,rarity,price,created_at,description,photo,model,background) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (owner, name, name, 1, rarity, price, now(), desc, photo, model, background))[1]
+    x("UPDATE nft_items SET art_no=?, art_style=?, art_seed=? WHERE id=?",
+      (art_no, art_style, art_seed, nid))
+    return nid
 
 
 OWNER_NFT_ASSET = Path(__file__).with_name("owner_nft_1.png")
@@ -4472,7 +4560,7 @@ def nft_card(n: dict) -> str:
         pins.append("в профиле")
     head = (f"<b>{esc(n['name'])}</b> · Telegram\n"
             f"<code>{'·' * 21}</code>\n"
-            f"🗒 <b>Уникальный номер:</b> #{num} · бирка № {int(n.get('art_no') or n['id']):04d}\n"
+            f"🗒 <b>Уникальный номер:</b> #{num} · бирка № {int(n.get('art_no') or n['id']):03d}\n"
             f"🏷 <b>Тираж:</b> {num}/{total}\n"
             f"⏰ <b>Куплен:</b> {nft_minted_at(n)}\n"
             f"💎 <b>Цена:</b> {price} RCOIN\n"
@@ -4511,18 +4599,22 @@ def nft_upgrade(uid: int, nid: int) -> Tuple[bool, str, Optional[dict]]:
     old_bg = bg_label(n.get("background") or "")
     pool = [m for m in REDU_MODEL_NAMES if m != old_model] or list(REDU_MODEL_NAMES)
     model = random.choice(pool)
-    bg_pool = [b for b in PREMIUM_BGS if b != old_bg] or PREMIUM_BGS
+    bg_pool = [b for b in PREMIUM_BGS if b != old_bg] or list(PREMIUM_BGS)
     background = random.choice(bg_pool)
-    art_no = int(n.get("art_no") or n["id"]) + 1
+    skin = REDU_SKINS.get(background) or REDU_SKINS["Чёрный"]
+    old_style = str(n.get("art_style") or "")
+    style_pool = [s for s in skin["patterns"] if s != old_style] or list(skin["patterns"])
+    art_style = random.choice(style_pool)
+    art_no = next_art_no()
     art_seed = random.randint(1, 2_000_000_000)
     rarity = nft_rarity_for_level(level)
     val = nft_value({**n, "level": level, "rarity": rarity, "model": model, "background": background})
-    x("UPDATE nft_items SET level=?, rarity=?, price=?, model=?, background=?, art_no=?, art_seed=? "
+    x("UPDATE nft_items SET level=?, rarity=?, price=?, model=?, background=?, art_style=?, art_no=?, art_seed=? "
       "WHERE id=? AND owner_id=?",
-      (level, rarity, val, model, background, art_no, art_seed, n["id"], uid))
+      (level, rarity, val, model, background, art_style, art_no, art_seed, n["id"], uid))
     make_nft_image(n["id"])
     n2 = q("SELECT * FROM nft_items WHERE id=?", (n["id"],), one=True)
-    return True, f"Новая модель: {model} · фон: {background} · № {art_no:04d}", n2
+    return True, f"Новая модель: {model} · фон: {background} · узор: {art_style} · № {art_no:03d}", n2
 
 
 def inv_get(uid: int) -> List[dict]:
@@ -8506,7 +8598,7 @@ function upgradeNft(id){
     showSheet('<div style="text-align:center"><span class="chip a">УЛУЧШЕНИЕ</span>'
       +'<img class="fullimg" src="'+safe(it.url)+'" alt="" style="margin:10px 0">'
       +'<h3>'+safe(it.name)+' <span class="chip">#'+it.id+'</span></h3>'
-      +'<p class="sub" style="margin-top:5px">'+safe(it.rarity)+' · '+safe(it.model)+' · '+safe(it.background)+' · № '+it.art_no+' · уровень '+it.level+'</p>'
+      +'<p class="sub" style="margin-top:5px">'+safe(it.rarity)+' · '+safe(it.model)+' · '+safe(it.background)+' · № '+String(it.art_no||0).padStart(3,'0')+' · уровень '+it.level+'</p>'
       +'<button class="btn" style="margin-top:12px" onclick="closeModal()">Готово</button></div>');
     haptic(); confetti(90); toast('Редкость: '+it.rarity);
   });
@@ -11119,6 +11211,7 @@ async def main():
     redo_archive_v1()
     migrate_nft_art()
     ensure_owner_nft()
+    redo_models_v1()
     ar_restore()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     bot.session.middleware(PremiumOut())
@@ -13216,7 +13309,7 @@ def redu_card_png(level: int = 1) -> bytes:
 
 
 # ===================== REDO ART V2: модель, фон, узор, бирка =====================
-REDU_ART_VERSION = 4
+REDU_ART_VERSION = 10
 _REDU_CUT: Optional[Image.Image] = None
 _REDU_LOGO: Optional[Image.Image] = None
 _REDU_FONTS: Dict[Tuple[bool, int], Any] = {}
@@ -13247,6 +13340,9 @@ def _redu_model_sticker(model: str) -> Optional[Image.Image]:
         return None
     try:
         im = Image.open(path).convert("RGBA")
+        bb = im.getbbox()
+        if bb:
+            im = im.crop(bb)
     except Exception:
         log.exception("redu model %s", no)
         return None
@@ -13398,57 +13494,140 @@ def _redu_glow(im: Image.Image, cx: int, cy: int, radius: int, color, alpha: int
     return Image.alpha_composite(im, ov)
 
 
-def _redu_pattern(im: Image.Image, style: str, accent, seed: int) -> Image.Image:
+def _redu_mix(c1, c2, t: float):
+    return tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3))
+
+
+def _redu_pattern(im: Image.Image, style: str, base, light, ink, seed: int) -> Image.Image:
+    """Узоры в тон фона: геймпад, змейка, кубики, сердца и т.д."""
     rnd = random.Random(seed)
     w, h = im.size
     ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
-    if style == "stars":
-        for _ in range(130):
-            x, y = rnd.randrange(w), rnd.randrange(h)
-            r = rnd.choice((1, 1, 2, 2, 3))
-            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, rnd.randint(30, 150)))
-        for _ in range(12):
-            x, y = rnd.randrange(w), rnd.randrange(h)
-            L = rnd.randint(7, 18)
-            d.line((x - L, y, x + L, y), fill=accent + (110,), width=1)
-            d.line((x, y - L, x, y + L), fill=accent + (110,), width=1)
+    tint = _redu_mix(base, ink, 0.36)
+    alpha = 62
+
+    def gamepad(cx, cy, s):
+        d.rounded_rectangle((cx - s, cy - s * 0.52, cx + s, cy + s * 0.52), s * 0.42,
+                            outline=tint + (alpha,), width=max(2, s // 14))
+        d.line((cx - s * 0.62, cy, cx - s * 0.28, cy), fill=tint + (alpha,), width=max(2, s // 14))
+        d.line((cx - s * 0.45, cy - s * 0.17, cx - s * 0.45, cy + s * 0.17),
+               fill=tint + (alpha,), width=max(2, s // 14))
+        d.ellipse((cx + s * 0.28, cy - s * 0.24, cx + s * 0.48, cy - s * 0.04),
+                  outline=tint + (alpha,), width=max(2, s // 14))
+        d.ellipse((cx + s * 0.52, cy + s * 0.04, cx + s * 0.72, cy + s * 0.24),
+                  outline=tint + (alpha,), width=max(2, s // 14))
+
+    def dice(cx, cy, s):
+        d.rounded_rectangle((cx - s * 0.55, cy - s * 0.55, cx + s * 0.55, cy + s * 0.55),
+                            s * 0.18, outline=tint + (alpha,), width=max(2, s // 14))
+        for dx, dy in ((-0.24, -0.24), (0.24, -0.24), (0, 0), (-0.24, 0.24), (0.24, 0.24)):
+            r = s * 0.075
+            d.ellipse((cx + dx * s - r, cy + dy * s - r, cx + dx * s + r, cy + dy * s + r),
+                      fill=tint + (alpha,))
+
+    def heart(cx, cy, s):
+        r = s * 0.30
+        d.ellipse((cx - r * 2, cy - r, cx, cy + r), fill=tint + (alpha,))
+        d.ellipse((cx, cy - r, cx + r * 2, cy + r), fill=tint + (alpha,))
+        d.polygon([(cx - r * 1.95, cy + r * 0.2), (cx + r * 1.95, cy + r * 0.2),
+                   (cx, cy + r * 2.2)], fill=tint + (alpha,))
+
+    def arrows(cx, cy, s):
+        for k in (-1, 0, 1):
+            x = cx + k * s * 0.55
+            d.line((x - s * 0.22, cy + s * 0.34, x + s * 0.18, cy - s * 0.30),
+                   fill=tint + (alpha,), width=max(2, s // 12))
+            d.line((x + s * 0.18, cy - s * 0.30, x - s * 0.02, cy - s * 0.30),
+                   fill=tint + (alpha,), width=max(2, s // 12))
+            d.line((x + s * 0.18, cy - s * 0.30, x + s * 0.18, cy - s * 0.02),
+                   fill=tint + (alpha,), width=max(2, s // 12))
+
+    def snow(cx, cy, s):
+        for a in range(0, 360, 60):
+            r = math.radians(a)
+            d.line((cx, cy, cx + math.cos(r) * s, cy + math.sin(r) * s),
+                   fill=tint + (alpha,), width=max(2, s // 12))
+
+    def flame(cx, cy, s):
+        d.polygon([(cx, cy - s), (cx + s * 0.7, cy + s * 0.2), (cx + s * 0.35, cy + s * 0.8),
+                   (cx, cy + s * 0.35), (cx - s * 0.35, cy + s * 0.8), (cx - s * 0.7, cy + s * 0.2)],
+                  outline=tint + (alpha,), width=max(2, s // 12))
+
+    def sakura(cx, cy, s):
+        for a in range(0, 360, 72):
+            r = math.radians(a)
+            px, py = cx + math.cos(r) * s * 0.55, cy + math.sin(r) * s * 0.55
+            d.ellipse((px - s * 0.36, py - s * 0.36, px + s * 0.36, py + s * 0.36),
+                      outline=tint + (alpha,), width=max(2, s // 14))
+
+    def planet(cx, cy, s):
+        d.ellipse((cx - s * 0.7, cy - s * 0.7, cx + s * 0.7, cy + s * 0.7),
+                  outline=tint + (alpha,), width=max(2, s // 14))
+        d.ellipse((cx - s * 1.2, cy - s * 0.24, cx + s * 1.2, cy + s * 0.24),
+                  outline=tint + (alpha,), width=max(2, s // 14))
+
+    def hexagon(cx, cy, s):
+        pts = [(cx + math.cos(math.radians(60 * i - 30)) * s,
+                cy + math.sin(math.radians(60 * i - 30)) * s) for i in range(6)]
+        d.polygon(pts, outline=tint + (alpha,), width=max(2, s // 14))
+
+    icons = {"gamepad": gamepad, "dice": dice, "hearts": heart, "arrows": arrows,
+             "snow": snow, "flames": flame, "sakura": sakura, "planet": planet, "hex": hexagon}
+    if style == "snake":
+        for k in range(2):
+            pts = []
+            x0 = rnd.randint(-100, w // 2)
+            y0 = rnd.randint(110, h - 110)
+            for x in range(x0, x0 + 560, 22):
+                pts.append((x, y0 + math.sin((x - x0) / 66 + k) * 48))
+            d.line(pts, fill=tint + (alpha + 34,), width=20, joint="curve")
+            for (x, y) in pts[::2]:
+                d.ellipse((x - 6, y - 6, x + 6, y + 6), fill=light + (alpha + 40,))
+            hx, hy = pts[-1]
+            d.ellipse((hx - 15, hy - 13, hx + 17, hy + 15), fill=tint + (alpha + 50,))
+            d.line((hx + 12, hy, hx + 30, hy - 6), fill=tint + (alpha + 50,), width=3)
+            d.line((hx + 12, hy + 2, hx + 30, hy + 8), fill=tint + (alpha + 50,), width=3)
+    elif style in icons:
+        draw = icons[style]
+        step = 128
+        for gy in range(-20, h + step, step):
+            for gx in range(-20, w + step, step):
+                draw(gx + (step // 2 if (gy // step) % 2 else 0), gy, 40)
     elif style == "grid":
-        for x in range(0, w, 46):
-            d.line((x, 0, x, h), fill=(255, 255, 255, 13), width=1)
-        for y in range(0, h, 46):
-            d.line((0, y, w, y), fill=(255, 255, 255, 13), width=1)
-        for _ in range(14):
-            x, y = rnd.randrange(w), rnd.randrange(h)
-            d.ellipse((x - 26, y - 26, x + 26, y + 26), outline=accent + (55,), width=2)
-    elif style == "carbon":
-        for x in range(-h, w, 28):
-            d.line((x, 0, x + h, h), fill=(255, 255, 255, 9), width=9)
-        for x in range(-h, w, 56):
-            d.line((x, 0, x + h, h), fill=accent + (16,), width=2)
+        for x in range(0, w, 52):
+            d.line((x, 0, x, h), fill=tint + (26,), width=1)
+        for y in range(0, h, 52):
+            d.line((0, y, w, y), fill=tint + (26,), width=1)
     elif style == "waves":
         for k in range(6):
-            pts = [(x, h * 0.24 + k * 52 + math.sin(x / 95 + k) * 16) for x in range(0, w, 10)]
-            d.line(pts, fill=accent + (24,), width=2)
+            pts = [(x, h * 0.22 + k * 54 + math.sin(x / 95 + k) * 18) for x in range(0, w, 10)]
+            d.line(pts, fill=tint + (34,), width=3)
     elif style == "rays":
         cx, cy = w * 0.5, -h * 0.2
-        for a in range(0, 360, 10):
+        for a in range(0, 360, 12):
             r = math.radians(a)
             d.line((cx, cy, cx + math.cos(r) * h * 1.6, cy + math.sin(r) * h * 1.6),
-                   fill=accent + (14,), width=2)
+                   fill=tint + (24,), width=2)
     elif style == "bokeh":
-        for _ in range(34):
+        for _ in range(30):
             x, y = rnd.randrange(w), rnd.randrange(h)
-            r = rnd.randint(10, 60)
-            d.ellipse((x - r, y - r, x + r, y + r), fill=accent + (rnd.randint(8, 24),))
-    elif style == "aurora":
-        for k in range(4):
-            pts = [(x, h * 0.18 + k * 38 + math.sin(x / 130 + k * 1.7) * 36) for x in range(0, w, 8)]
-            d.line(pts, fill=accent + (22,), width=24)
+            r = rnd.randint(12, 58)
+            d.ellipse((x - r, y - r, x + r, y + r), fill=tint + (rnd.randint(10, 26),))
+    elif style == "stars":
+        for _ in range(150):
+            x, y = rnd.randrange(w), rnd.randrange(h)
+            r = rnd.choice((1, 1, 2, 2, 3))
+            d.ellipse((x - r, y - r, x + r, y + r), fill=light + (rnd.randint(40, 170),))
+        for _ in range(10):
+            x, y = rnd.randrange(w), rnd.randrange(h)
+            L = rnd.randint(8, 18)
+            d.line((x - L, y, x + L, y), fill=tint + (80,), width=1)
+            d.line((x, y - L, x, y + L), fill=tint + (80,), width=1)
     else:
-        for _ in range(700):
+        for _ in range(600):
             x, y = rnd.randrange(w), rnd.randrange(h)
-            d.point((x, y), fill=(255, 255, 255, rnd.randint(5, 18)))
+            d.point((x, y), fill=light + (rnd.randint(10, 30),))
     return Image.alpha_composite(im, ov)
 
 
@@ -13514,7 +13693,8 @@ def _redu_accessory(im: Image.Image, model: str, seed: int) -> Image.Image:
 
 def _redu_sig(n: dict, cutout: bool, prefix: str) -> str:
     fields = (prefix, n.get("id"), int(n.get("level") or 1), int(n.get("art_no") or 0),
-              n.get("model") or "", n.get("background") or "", int(bool(cutout)), REDU_ART_VERSION)
+              n.get("model") or "", n.get("background") or "", n.get("art_style") or "",
+              int(bool(cutout)), REDU_ART_VERSION)
     return hashlib.md5("|".join(map(str, fields)).encode("utf-8")).hexdigest()[:12]
 
 
@@ -13555,54 +13735,54 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
         im.alpha_composite(char, (pad, pad))
     else:
         W, H = 1000, 640
-        c1, c2, accent = REDU_PALETTES.get(bg, REDU_PALETTES["Чёрный бархат"])
-        im = _redu_grad(W, H, c1, c2)
-        im = _redu_glow(im, int(W * 0.18), int(H * 0.12), 330, accent, 55)
-        im = _redu_glow(im, int(W * 0.9), int(H * 0.8), 340, c1, 60)
-        im = _redu_pattern(im, REDU_PATTERNS.get(bg, "dust"), accent, seed)
+        skin = REDU_SKINS.get(bg) or REDU_SKINS["Чёрный"]
+        base, light, ink = skin["base"], skin["light"], skin["ink"]
+        style = str(n.get("art_style") or "")
+        if not style:
+            style = skin["patterns"][seed % len(skin["patterns"])]
+        im = Image.new("RGBA", (W, H), base + (255,))
+        im = _redu_glow(im, int(W * 0.50), int(H * 0.28), 580, light, 175)
+        im = _redu_glow(im, int(W * 0.18), int(H * 0.04), 420, light, 80)
+        im = _redu_pattern(im, style, base, light, ink, seed)
         d = ImageDraw.Draw(im, "RGBA")
-        d.rounded_rectangle((16, 16, W - 16, H - 16), 32, outline=accent + (210,), width=4)
-        d.rounded_rectangle((26, 26, W - 26, H - 26), 26, outline=(255, 255, 255, 24), width=1)
         logo = _redu_logo().copy()
         logo.thumbnail((250, 180), Image.LANCZOS)
         im.alpha_composite(logo, (42, 30))
         if sticker is not None:
-            char = _redu_fit_height(char, 380)
+            char = _redu_fit_height(char, 470)
             char = char.filter(ImageFilter.UnsharpMask(1.0, 70, 2))
         else:
             char = _redu_fit_height(char, 460)
             char = _redu_accessory(char, model, seed)
-        sh = Image.new("RGBA", (W, 170), (0, 0, 0, 0))
-        ImageDraw.Draw(sh).ellipse((W * 0.18, 20, W * 0.7, 140), fill=(0, 0, 0, 120))
-        sh = sh.filter(ImageFilter.GaussianBlur(18))
-        im.alpha_composite(sh, (0, H - 150))
-        dx = -70 if sticker is not None else 0
+        sh = Image.new("RGBA", (W, 190), (0, 0, 0, 0))
+        sh_w = int(char.width * 1.12)
+        ImageDraw.Draw(sh).ellipse(((W - sh_w) // 2, 35, (W + sh_w) // 2, 145), fill=ink + (85,))
+        sh = sh.filter(ImageFilter.GaussianBlur(16))
+        im.alpha_composite(sh, (0, H - 170))
+        dx = -115 if sticker is not None else 0
         bottom = int(H * 0.94) if sticker is not None else int(H * 0.90)
         im.alpha_composite(char, ((W - char.width) // 2 + dx, bottom - char.height))
         d = ImageDraw.Draw(im, "RGBA")
-        d.rounded_rectangle((W - 286, 38, W - 42, 88), 25, fill=(0, 0, 0, 90),
-                            outline=accent + (120,), width=2)
-        d.text((W - 264, 51), f"RUBIN  #{art_no:04d}", font=_redu_font(True, 21),
-               fill=(255, 255, 255, 235))
         tx, ty, tw, th = W - 336, H - 168, 286, 112
-        d.rounded_rectangle((tx, ty, tx + tw, ty + th), 24, fill=(6, 22, 58, 238),
-                            outline=(80, 170, 255, 255), width=4)
+        tag_bg = _redu_mix(base, ink, 0.78)
+        tag_text = (255, 255, 255, 245) if sum(tag_bg) < 420 else (20, 20, 26, 245)
+        tag_sub = (235, 245, 255, 225) if sum(tag_bg) < 420 else (40, 40, 50, 225)
+        d.rounded_rectangle((tx + 4, ty + 6, tx + tw + 4, ty + th + 6), 24,
+                            fill=(0, 0, 0, 55))
+        d.rounded_rectangle((tx, ty, tx + tw, ty + th), 24, fill=tag_bg + (240,),
+                            outline=light + (235,), width=3)
         d.rounded_rectangle((tx + 8, ty + 8, tx + tw - 8, ty + th - 8), 18,
-                            outline=(130, 200, 255, 80), width=1)
+                            outline=light + (70,), width=1)
         d.ellipse((tx - 14, ty + th // 2 - 12, tx + 10, ty + th // 2 + 12),
-                  fill=(6, 22, 58, 255), outline=(80, 170, 255, 255), width=3)
-        d.line((tx - 24, ty + th // 2 - 6, tx - 4, ty + th // 2 - 18),
-               fill=(160, 210, 255, 200), width=3)
-        d.text((tx + 38, ty + 14), f"№ {art_no:04d}", font=_redu_font(True, 32),
-               fill=(255, 255, 255, 245))
-        d.text((tx + 40, ty + 58), model[:18], font=_redu_font(True, 21),
-               fill=(150, 215, 255, 255))
-        d.text((tx + 40, ty + 86), "RUBIN GIFT", font=_redu_font(True, 12),
-               fill=(120, 170, 230, 220))
-        # лёгкие уголки
-        for ax, ay, sx, sy in ((46, H - 46, 1, -1), (W - 46, H - 46, -1, -1)):
-            d.line((ax, ay, ax + 46 * sx, ay), fill=accent + (140,), width=3)
-            d.line((ax, ay, ax, ay + 26 * sy), fill=accent + (140,), width=3)
+                  fill=tag_bg + (255,), outline=light + (235,), width=3)
+        d.line((tx - 26, ty + th // 2 - 8, tx - 4, ty + th // 2 - 20),
+               fill=light + (200,), width=3)
+        d.text((tx + 40, ty + 14), f"№ {art_no:03d}", font=_redu_font(True, 34),
+               fill=tag_text)
+        d.text((tx + 40, ty + 60), model[:18], font=_redu_font(True, 21), fill=tag_sub)
+        d.text((tx + 40, ty + 88), "RUBIN GIFT", font=_redu_font(True, 12),
+               fill=tag_sub[:3] + (170,))
+
     out = io.BytesIO()
     im.save(out, "PNG", optimize=False, compress_level=3)
     data = out.getvalue()
@@ -13615,6 +13795,25 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
         _REDU_ART_MEM.clear()
     _REDU_ART_MEM[key] = data
     return data
+
+
+def redo_models_v1():
+    """Одноразово выдаёт всем старым NFT новую модель, чистый фон, узор и номер."""
+    if kv_get("redo_models:v1"):
+        return
+    try:
+        rows = q("SELECT id FROM nft_items")
+        for r in rows:
+            model = random.choice(REDU_MODEL_NAMES)
+            bg = random.choice(PREMIUM_BGS)
+            skin = REDU_SKINS[bg]
+            style = random.choice(skin["patterns"])
+            x("UPDATE nft_items SET model=?, background=?, art_style=?, art_no=?, art_seed=? WHERE id=?",
+              (model, bg, style, next_art_no(), random.randint(1, 2_000_000_000), r["id"]))
+        kv_set("redo_models:v1", "1")
+        log.warning("Модели Redo обновлены: %s NFT", len(rows))
+    except Exception:
+        log.exception("redo_models_v1")
 
 
 def redo_archive_v1():
@@ -14908,8 +15107,17 @@ def api_admin_nft_create(u, body):
         art_no = int(body.get("art_no") or 0)
     except (TypeError, ValueError):
         art_no = 0
-    x("UPDATE nft_items SET art_no=?, art_seed=? WHERE id=?",
-      (art_no or nid, random.randint(1, 2_000_000_000), nid))
+    if 1 <= art_no <= 500:
+        x("UPDATE nft_items SET art_no=? WHERE id=?", (art_no, nid))
+        try:
+            if int(kv_get("redo:art_seq") or 0) < art_no:
+                kv_set("redo:art_seq", str(art_no))
+        except (TypeError, ValueError):
+            pass
+    style = str(body.get("art_style") or "").strip()
+    valid_styles = {s for info in REDU_SKINS.values() for s in info["patterns"]}
+    if style in valid_styles:
+        x("UPDATE nft_items SET art_style=? WHERE id=?", (style, nid))
     make_nft_image(nid)
     n = q("SELECT * FROM nft_items WHERE id=?", (nid,), one=True)
     return {"ok": True, "msg": f"NFT #{nid} создан", "item": nft_public(n)}
@@ -15604,8 +15812,6 @@ def make_redo_nft(uid: int, rarity: str = "epic", desc: str = "Выиграно 
     model = random.choice(REDU_MODEL_NAMES)
     bg = random.choice(PREMIUM_BGS)
     nid = make_nft(uid, "Redo", rarity, "🔷", desc, model=model, background=bg)
-    x("UPDATE nft_items SET art_no=?, art_seed=? WHERE id=?",
-      (nid, random.randint(1, 2_000_000_000), nid))
     make_nft_image(nid)
     return nid
 
