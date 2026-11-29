@@ -63,7 +63,7 @@ HAS_BUTTON_STYLE = "style" in _BTN_FIELDS
 HAS_BUTTON_ICON = "icon_custom_emoji_id" in _BTN_FIELDS
 
 # ============================ КОНФИГ ============================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9176453419:AAHNmMOTd17-lKxERnixROhSOcRi91wIGto").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9176453419:AAEuowOv46j48gHtdg4pwdBGGTyiwYqCWf4").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "5257618084") or 0)
 ADMIN_IDS = {OWNER_ID} | {int(v) for v in re.findall(r"\d+", os.getenv("ADMIN_IDS", "5257618084"))}
 ADMIN_IDS.discard(0)
@@ -7940,7 +7940,7 @@ function haptic(){ try { tg.HapticFeedback.impactOccurred('light'); } catch(e){}
 function setBal(v){ if(v==null) return; var s=fmt(v); $('topBal').textContent=s; $('heroBal').textContent=s; $('pBal').textContent=s; if(ME) ME.balance=v; }
 function setTicker(t){
   var text = String(t||'').trim();
-  if(!text) text = 'GMines · Новая чёрная коллекция NFT · Апгрейдер 2.0';
+  if(!text) text = 'RubinGift · Коллекция Redo · Апгрейдер';
   var one = safe(text) + '  •  ';
   var chunk = one + one + one;
   ['tickerTrack','upgTickerTrack'].forEach(function(id){
@@ -10875,6 +10875,7 @@ async def main():
     ledger_schema()
     normalize_balances()
     reset_nft_collection_v8()
+    fix_owner_rank()
     migrate_nft_art()
     ensure_owner_nft()
     ar_restore()
@@ -12963,6 +12964,56 @@ def fin_png_path(nid: int) -> Optional[Path]:
     return p if p.is_file() else None
 
 
+REDU_PATH = Path(__file__).with_name("assets") / "redu.png"
+
+
+def _redu_ready() -> bool:
+    return REDU_PATH.is_file()
+
+
+def redu_card_png(level: int = 1) -> bytes:
+    """Redo: маскот из assets/redu.png. Уровень 1 — белый фон, дальше фон и узор."""
+    size = 900
+    lvl = max(1, min(10, int(level or 1)))
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    grad = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(grad)
+    for y in range(size):
+        k = y / size
+        d.line([(0, y), (size, y)],
+               fill=(int(30 + 40 * k), int(90 + 60 * k), int(210 - 40 * k), 255))
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((10, 10, size - 10, size - 10), radius=64, fill=255)
+    canvas.paste(grad, (0, 0), mask)
+    if lvl >= 2:
+        d = ImageDraw.Draw(canvas)
+        for _ in range(40 + lvl * 10):
+            x, y = random.randint(30, size - 30), random.randint(120, size - 110)
+            r = random.choice((2, 3, 4, 6))
+            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, 26 + lvl * 4))
+    im = Image.open(REDU_PATH).convert("RGBA")
+    im.thumbnail((740, 740))
+    px = im.load()
+    for yy in range(im.height):
+        for xx in range(im.width):
+            r_, g_, b_, a_ = px[xx, yy]
+            if r_ > 242 and g_ > 242 and b_ > 242:
+                px[xx, yy] = (r_, g_, b_, 0)
+    canvas.alpha_composite(im, ((size - im.width) // 2, (size - im.height) // 2))
+    out = io.BytesIO()
+    canvas.convert("RGB").save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+def fix_owner_rank():
+    """Галочка владельца не должна превращаться в ADMIN ни при каких выдачах."""
+    try:
+        if OWNER_ID and get_user(OWNER_ID):
+            update_user(OWNER_ID, rank_title="Владелец", is_official=1)
+    except Exception:
+        log.warning("owner rank fix failed", exc_info=True)
+
+
 def png_nft(seed: int, title: str, photo: str = "", model: str = "",
             background: str = "", rarity: str = "common", level: int = 1) -> bytes:
     """PNG карточки для Telegram. На диске кэш v8; SVG хранится рядом для превью в вебке."""
@@ -13252,6 +13303,8 @@ def _nft_gmines_card(seed: int, title: str, model: str, background: str, rarity:
 def png_nft(seed: int, title: str, photo: str = "", model: str = "",
             background: str = "", rarity: str = "common", level: int = 1) -> bytes:
     """NFT в стиле примеров: цветной фон, водяные знаки, бренд и номер."""
+    if str(title or "").strip().lower().startswith("redo") and _redu_ready():
+        return redu_card_png(level)  # именно маскот Redo
     if photo == "blank":
         return _nft_gmines_card(seed, title, model, background, rarity, level, sealed=True)
     if photo == "photo":
