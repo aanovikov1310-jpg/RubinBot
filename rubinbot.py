@@ -76,7 +76,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 # Render: папку монтируют в /var/data (или задают DATA_DIR/DB_DIR). Тогда база лежит в ней,
 # иначе в каталоге приложения остаётся data/ — так файл не теряется при рестартах.
 def _pick_db_file() -> str:
-    explicit = os.getenv("DB_FILE", "").strip()
+    explicit = os.getenv("DB_FILE", "rubin.db").strip()
     if explicit:
         return explicit
     candidates = []
