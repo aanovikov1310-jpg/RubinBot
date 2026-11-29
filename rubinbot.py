@@ -9,6 +9,7 @@ Render:  Start Command `python rubinbot.py`, переменные окружен
 import asyncio
 import atexit
 import base64
+from collections import deque
 import hashlib
 import hmac
 import json
@@ -705,7 +706,8 @@ SCHEMA = [
 EXTRA_COLS = {
     "nft_archive": {"price": "INTEGER DEFAULT 0"},
     "nft_items": {"photo": "TEXT DEFAULT '🎨'", "model": "TEXT DEFAULT 'Стандартный'",
-                  "background": "TEXT DEFAULT 'Обычный'", "base_name": "TEXT DEFAULT ''"},
+                  "background": "TEXT DEFAULT 'Обычный'", "base_name": "TEXT DEFAULT ''",
+                  "art_no": "INTEGER DEFAULT 0", "art_seed": "INTEGER DEFAULT 0"},
     "gifts": {"expires_at": "INTEGER DEFAULT 0"},
     "treasury_settings": {"daily_enabled": "INTEGER DEFAULT 1", "daily_amount": "INTEGER DEFAULT 100000",
                           "daily_hour": "INTEGER DEFAULT 12"},
@@ -4141,9 +4143,17 @@ NFT_POOL = {
              ("Северное сияние Prime", "🌠"), ("GTA 6 Vice City", "🌴")],
 }
 MODELS = [("Стандартный", 1.0, 30), ("Зимний", 1.2, 25), ("Снежный", 1.4, 18), ("Золотой", 2.0, 12),
-          ("Неоновый", 2.5, 8), ("Призрачный", 3.5, 5), ("Космический", 5.0, 2)]
+          ("Неоновый", 2.5, 8), ("Призрачный", 3.5, 5), ("Космический", 5.0, 2),
+          ("Рубиновый", 2.2, 10), ("Теневой", 1.8, 12), ("Кибер", 2.4, 9),
+          ("Аврора", 2.8, 7), ("Сакура", 2.1, 9), ("Платиновый", 3.0, 6),
+          ("Изумрудный", 2.2, 8), ("Огненный", 2.6, 7)]
 BGS = [("Чёрный бархат", 1.0, 30), ("Обсидиан", 1.2, 25), ("Дым", 1.5, 18),
-       ("Нуар", 2.0, 14), ("Оникс", 3.0, 8), ("Полночь", 4.0, 5)]
+       ("Нуар", 2.0, 14), ("Оникс", 3.0, 8), ("Полночь", 4.0, 5),
+       ("Рубиновый", 2.5, 8), ("Чёрное золото", 3.0, 6), ("Аврора", 2.7, 7),
+       ("Космос", 3.5, 5), ("Неон", 2.2, 9), ("Изумруд", 2.4, 7),
+       ("Сакура", 2.0, 8), ("Платина", 3.2, 5), ("Кровь", 2.6, 6), ("Золотой", 3.4, 5)]
+PREMIUM_BGS = ["Рубиновый", "Чёрное золото", "Аврора", "Космос", "Неон",
+               "Изумруд", "Сакура", "Платина", "Кровь", "Золотой"]
 BG_ALIASES = {"Обычный": "Чёрный бархат", "Морозный": "Обсидиан", "Праздничный": "Дым",
               "Звёздный": "Нуар", "Северное сияние": "Оникс", "Галактика": "Полночь"}
 
@@ -4226,22 +4236,27 @@ def case_open(uid: int, key: str) -> dict:
                    c["price"] * 2, model=model, background=bg)
     make_nft_image(nid)
     n = q("SELECT * FROM nft_items WHERE id=?", (nid,), one=True)
-    return {"ok": True, "id": nid, "name": name, "model": model, "case": c["name"],
-            "url": f"/nft/{nid}?v=1", "balance": get_user(uid)["balance_coin"],
-            "item": nft_public(n)}
+    item = nft_public(n)
+    return {"ok": True, "id": nid, "name": item["name"], "model": model, "case": c["name"],
+            "url": item["url"], "balance": get_user(uid)["balance_coin"],
+            "item": item}
 
 
 def nft_public(n: dict, ver: int = 0) -> dict:
     level = int(n.get("level") or 1)
     rar = nft_rarity_for_level(level)
-    return {"id": n["id"], "name": n["name"], "level": level,
+    art_no = int(n.get("art_no") or n["id"])
+    sig = _redu_sig(n, False, "nft")
+    cut_sig = _redu_sig(n, True, "nft")
+    return {"id": n["id"], "name": n["name"], "level": level, "art_no": art_no,
             "model": n.get("model") or "Стандартный",
             "background": bg_label(n.get("background")),
             "rarity": RARITY_NAME.get(rar, "Без редкости"),
             "rarity_key": rar,
             "value": nft_value(n),
             "upgrade_cost": nft_upgrade_cost(n),
-            "url": "/redu",
+            "url": f"/nft/{n['id']}?v={sig}",
+            "cut_url": f"/nft/{n['id']}?cut=1&v={cut_sig}",
             "in_balance": False, "in_profile": False}
 
 
@@ -4256,6 +4271,9 @@ def _sync_nft_sequence():
 
 def make_nft(owner: int, name: str, rarity: str, photo: str = None, desc: str = "", price: int = None,
              model: str = None, background: str = None, nft_id: Optional[int] = None) -> int:
+    name = str(name or "Redo").strip()
+    if not name.lower().startswith("redo"):
+        name = f"Redo · {name}"[:30]
     if photo is None:
         photo = next((e for n, e in nft_pool(rarity) if n == name), random.choice(PHOTOS))
     price = price or RARITY_BASE.get(rarity, 50_000)
@@ -4427,7 +4445,7 @@ def nft_card(n: dict) -> str:
         pins.append("в профиле")
     head = (f"<b>{esc(n['name'])}</b> · Telegram\n"
             f"<code>{'·' * 21}</code>\n"
-            f"🗒 <b>Уникальный номер:</b> #{num}\n"
+            f"🗒 <b>Уникальный номер:</b> #{num} · бирка № {int(n.get('art_no') or n['id']):04d}\n"
             f"🏷 <b>Тираж:</b> {num}/{total}\n"
             f"⏰ <b>Куплен:</b> {nft_minted_at(n)}\n"
             f"💎 <b>Цена:</b> {price} RCOIN\n"
@@ -4447,7 +4465,7 @@ def nft_upgrade_cost(n: dict) -> int:
 
 
 def nft_upgrade(uid: int, nid: int) -> Tuple[bool, str, Optional[dict]]:
-    """Улучшение NFT: открывает арт и одну из двух редкостей (редкий/эпический)."""
+    """Улучшение: новая уникальная модель, дорогой фон и новый номер на бирке."""
     n = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (int(nid), uid), one=True)
     if not n:
         return False, "NFT не найден", None
@@ -4462,13 +4480,24 @@ def nft_upgrade(uid: int, nid: int) -> Tuple[bool, str, Optional[dict]]:
     if not spend(uid, cost):
         return False, f"Нужно {fmt(cost)} RCOIN", None
     level += 1
-    # Цвет фона и модель — выбор владельца; апгрейд их не трогает, только добавляет слои.
+    old_model = str(n.get("model") or "Стандартный")
+    old_bg = bg_label(n.get("background") or "")
+    pool = [(m, w) for m, _, w in MODELS if m != old_model]
+    if not pool:
+        pool = [(m, w) for m, _, w in MODELS]
+    model = random.choices([m for m, _ in pool], weights=[w for _, w in pool])[0]
+    bg_pool = [b for b in PREMIUM_BGS if b != old_bg] or PREMIUM_BGS
+    background = random.choice(bg_pool)
+    art_no = int(n.get("art_no") or n["id"]) + 1
+    art_seed = random.randint(1, 2_000_000_000)
     rarity = nft_rarity_for_level(level)
-    val = nft_value({**n, "level": level, "rarity": rarity})
-    x("UPDATE nft_items SET level=?, rarity=?, price=? WHERE id=? AND owner_id=?",
-      (level, rarity, val, n["id"], uid))
+    val = nft_value({**n, "level": level, "rarity": rarity, "model": model, "background": background})
+    x("UPDATE nft_items SET level=?, rarity=?, price=?, model=?, background=?, art_no=?, art_seed=? "
+      "WHERE id=? AND owner_id=?",
+      (level, rarity, val, model, background, art_no, art_seed, n["id"], uid))
     make_nft_image(n["id"])
-    return True, f"Уровень {level} · {RARITY_NAME[rarity]}", q("SELECT * FROM nft_items WHERE id=?", (n["id"],), one=True)
+    n2 = q("SELECT * FROM nft_items WHERE id=?", (n["id"],), one=True)
+    return True, f"Модель «{model}» · фон «{background}» · № {art_no:04d}", n2
 
 
 def inv_get(uid: int) -> List[dict]:
@@ -7528,8 +7557,8 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 .bcName{position:absolute;left:16px;bottom:14px;color:#fff;font:800 13px/1 inherit;letter-spacing:.06em}
 .bcChip{position:absolute;right:16px;top:14px;width:36px;height:27px;border-radius:7px;
   background:linear-gradient(140deg,#f7f9ff,#c2cde3);box-shadow:inset 0 0 0 1px rgba(0,0,0,.16)}
-.cardNft{position:absolute;width:26%;aspect-ratio:1;border-radius:12px;object-fit:cover;
-  box-shadow:0 6px 18px rgba(0,0,0,.45);cursor:grab;touch-action:none}
+.cardNft{position:absolute;width:26%;aspect-ratio:1;border-radius:12px;object-fit:contain;
+  background:transparent;box-shadow:0 6px 18px rgba(0,0,0,.45);cursor:grab;touch-action:none}
 .bcColors{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
 .bcDot{width:26px;height:26px;border-radius:50%;border:2px solid rgba(255,255,255,.35);cursor:pointer}
 .cardHead{display:flex;justify-content:space-between;align-items:center;gap:8px}
@@ -8091,7 +8120,7 @@ function cardRender(){
     return;
   }
   var stickers=(CARD.nfts||[]).map(function(n,i){
-    return '<img class="cardNft" data-i="'+i+'" src="/redu" style="left:'+n.x+'%;top:'+n.y+'%" draggable="false" alt="">';
+    return '<img class="cardNft" data-i="'+i+'" src="/nft/'+n.id+'?cut=1" style="left:'+n.x+'%;top:'+n.y+'%" draggable="false" alt="">';
   }).join('');
   var owned=CARD.colors||[];
   var all=CARD.all_colors||[];
@@ -8139,7 +8168,7 @@ function cardAdd(){
     var h='<div class="h"><h2>Добавить NFT</h2><button class="mini" onclick="closeModal()">Закрыть</button></div>'
       +'<div class="pickgrid">';
     items.forEach(function(it){
-      h+='<div class="pick" onclick="cardPlace('+it.id+')"><img src="/redu" alt=""><b>'+safe(it.name)+'</b></div>';
+      h+='<div class="pick" onclick="cardPlace('+it.id+')"><img src="/nft/'+it.id+'?cut=1" alt=""><b>'+safe(it.name)+'</b></div>';
     });
     showSheet(h+'</div>');
   });
@@ -8452,7 +8481,7 @@ function upgradeNft(id){
     showSheet('<div style="text-align:center"><span class="chip a">УЛУЧШЕНИЕ</span>'
       +'<img class="fullimg" src="'+safe(it.url)+'" alt="" style="margin:10px 0">'
       +'<h3>'+safe(it.name)+' <span class="chip">#'+it.id+'</span></h3>'
-      +'<p class="sub" style="margin-top:5px">'+safe(it.rarity)+' · '+safe(it.model)+' · уровень '+it.level+'</p>'
+      +'<p class="sub" style="margin-top:5px">'+safe(it.rarity)+' · '+safe(it.model)+' · '+safe(it.background)+' · № '+it.art_no+' · уровень '+it.level+'</p>'
       +'<button class="btn" style="margin-top:12px" onclick="closeModal()">Готово</button></div>');
     haptic(); confetti(90); toast('Редкость: '+it.rarity);
   });
@@ -8465,15 +8494,18 @@ function openAdminCreate(){
   showSheet('<div><div class="shead"><h3>Кастомный NFT</h3><button class="xb" onclick="closeModal()">'+icon('x','sm')+'</button></div>'
     +'<label>Название</label><input id="acName" type="text" maxlength="30" placeholder="Капибара босс">'
     +'<label>Личный номер (0 — выдаст автоматически)</label><input id="acNum" type="number" min="0" value="0" inputmode="numeric">'
+    +'<label>Номер на бирке (0 — как ID)</label><input id="acArtNo" type="number" min="0" value="0" inputmode="numeric">'
     +'<label>Редкость</label><select id="acRar"><option value="none">Без редкости (откроется после улучшения)</option><option value="rare">Редкий</option><option value="epic">Эпический</option></select>'
-    +'<label>Модель</label><select id="acModel"><option value="">Случайная</option><option>Стандартный</option><option>Зимний</option><option>Снежный</option><option>Золотой</option><option>Неоновый</option><option>Призрачный</option><option>Космический</option></select>'
+    +'<label>Модель</label><select id="acModel"><option value="">Случайная</option><option>Стандартный</option><option>Зимний</option><option>Снежный</option><option>Золотой</option><option>Неоновый</option><option>Призрачный</option><option>Космический</option><option>Рубиновый</option><option>Теневой</option><option>Кибер</option><option>Аврора</option><option>Сакура</option><option>Платиновый</option><option>Изумрудный</option><option>Огненный</option></select>'
+    +'<label>Фон</label><select id="acBg"><option value="">Случайный</option><option>Чёрный бархат</option><option>Обсидиан</option><option>Дым</option><option>Нуар</option><option>Оникс</option><option>Полночь</option><option>Рубиновый</option><option>Чёрное золото</option><option>Аврора</option><option>Космос</option><option>Неон</option><option>Изумруд</option><option>Сакура</option><option>Платина</option><option>Кровь</option><option>Золотой</option></select>'
     +'<label>Своё фото (необязательно)</label><input id="acFile" type="file" accept="image/*">'
     +'<button class="btn" style="margin-top:12px" onclick="adminCreate()">Создать</button>'
     +'<p class="tiny" style="margin-top:8px">Номер должен быть свободен. Фото до 8 МБ, картинка генерируется на сервере.</p></div>');
 }
 function adminCreate(){
   var name=($('acName').value||'').trim(); if(!name) return toast('Введи название');
-  var rar=$('acRar').value, body={name:name, number:num($('acNum').value), model:$('acModel').value, rarity:(rar==='none'?'common':rar)};
+  var rar=$('acRar').value, body={name:name, number:num($('acNum').value), art_no:num($('acArtNo').value),
+    model:$('acModel').value, background:$('acBg').value, rarity:(rar==='none'?'common':rar)};
   var f=$('acFile').files && $('acFile').files[0];
   if(!f){ return send(); }
   if(f.size>8*1024*1024) return toast('Фото до 8 МБ');
@@ -8718,7 +8750,7 @@ function eSpin(){
   var n = findNft(E.id); if(!n) return;
   var btn=$('upgBtn'); btn.disabled=true;
   var btnText=$('upgText'); if(btnText) btnText.textContent='Крутим…';
-  var box=$('dialBox'), beam=$('beam');
+  var box=$('dialBox'), beam=$('beam'), zw=$('zoneWrap');
   box.classList.add('spinning');
   var body = {ids:eIds(), bet:E.bet, target:(E.target==='suit'?'':E.target), mode:E.mode};
   if(E.target && E.target.indexOf('a:')===0) body.lot = num(E.target.slice(2));
@@ -8729,7 +8761,7 @@ function eSpin(){
     }
     var chNow = j.chance || ch;
     zw.innerHTML = '<path d="'+zonePath(chNow).d+'" fill="url(#gw)" opacity=".92"/>';
-    span = Math.max(2.5, chNow*3.6);      // сектор победы = фактический шанс сервера
+    var span = Math.max(2.5, chNow*3.6);      // сектор победы = фактический шанс сервера
     var win = !!j.win;
     var turns = 5 + Math.floor(Math.random()*3);
     var targetDeg;
@@ -11057,8 +11089,10 @@ async def main():
     ledger_schema()
     normalize_balances()
     reset_nft_collection_v8()
+    seed_nft_archive()
     fix_owner_rank()
     wipe_non_redo_v1()
+    redo_archive_v1()
     migrate_nft_art()
     ensure_owner_nft()
     ar_restore()
@@ -11301,18 +11335,19 @@ def mono(n: int) -> str:
 
 
 def nft_photo(uid: int, kind: str = "balance"):
-    """Фото NFT для баланса/профиля: всегда картинка Redo из assets."""
+    """Фото NFT для баланса/профиля: сгенерированная карточка Redo."""
     u = get_user(uid)
     col = "profile_nft_id" if kind == "profile" else "balance_nft_id"
     chosen = int(u.get(col) or 0)
     if not chosen:
         return "", ""
-    r = q("SELECT id,name FROM nft_items WHERE id=? AND owner_id=?", (chosen, uid), one=True)
+    r = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (chosen, uid), one=True)
     if not r:
         return "", ""
     cap = f"🖼 #{r['id']} · {r['name']}"
     if _redu_ready():
-        return (f"{WEBAPP_URL}/redu" if WEBAPP_URL else str(REDU_PATH)), cap
+        url = nft_public(r)["url"]
+        return (f"{WEBAPP_URL}{url}" if WEBAPP_URL else ""), cap
     return "", cap
 
 
@@ -13156,6 +13191,382 @@ def redu_card_png(level: int = 1) -> bytes:
     return _REDU_BYTES
 
 
+# ===================== REDO ART V2: модель, фон, узор, бирка =====================
+REDU_ART_VERSION = 1
+_REDU_CUT: Optional[Image.Image] = None
+_REDU_LOGO: Optional[Image.Image] = None
+_REDU_FONTS: Dict[Tuple[bool, int], Any] = {}
+_REDU_ART_MEM: Dict[str, bytes] = {}
+
+REDU_PALETTES = {
+    "Чёрный бархат": ((8, 8, 12), (22, 16, 30), (180, 160, 255)),
+    "Обсидиан": ((6, 10, 18), (18, 34, 52), (90, 180, 255)),
+    "Дым": ((18, 18, 22), (44, 40, 50), (200, 200, 220)),
+    "Нуар": ((4, 4, 8), (24, 10, 18), (255, 80, 120)),
+    "Оникс": ((2, 6, 10), (10, 30, 40), (80, 255, 210)),
+    "Полночь": ((6, 4, 20), (30, 10, 60), (160, 120, 255)),
+    "Рубиновый": ((30, 0, 10), (90, 0, 30), (255, 60, 90)),
+    "Чёрное золото": ((8, 7, 4), (40, 30, 10), (255, 200, 90)),
+    "Аврора": ((2, 18, 24), (10, 60, 70), (90, 255, 190)),
+    "Космос": ((4, 2, 18), (24, 8, 60), (180, 120, 255)),
+    "Неон": ((4, 0, 20), (30, 0, 60), (255, 60, 220)),
+    "Изумруд": ((2, 16, 12), (8, 50, 40), (80, 255, 160)),
+    "Сакура": ((30, 8, 20), (90, 30, 60), (255, 160, 200)),
+    "Платина": ((18, 20, 26), (50, 56, 70), (230, 240, 255)),
+    "Кровь": ((24, 0, 0), (80, 10, 10), (255, 50, 50)),
+    "Золотой": ((30, 22, 4), (90, 70, 10), (255, 220, 110)),
+}
+REDU_PATTERNS = {
+    "Чёрный бархат": "dust", "Обсидиан": "stars", "Дым": "waves", "Нуар": "dust",
+    "Оникс": "grid", "Полночь": "stars", "Рубиновый": "rays", "Чёрное золото": "rays",
+    "Аврора": "aurora", "Космос": "stars", "Неон": "bokeh", "Изумруд": "grid",
+    "Сакура": "bokeh", "Платина": "waves", "Кровь": "dust", "Золотой": "rays",
+}
+
+
+def _redu_font(bold: bool, size: int):
+    key = (bold, int(size))
+    f = _REDU_FONTS.get(key)
+    if f is None:
+        f = _nft_font(bold, size)
+        _REDU_FONTS[key] = f
+    return f
+
+
+def _redu_cutout() -> Image.Image:
+    """Персонаж Redo без фона, надписи и бирки. Кэшируется."""
+    global _REDU_CUT
+    if _REDU_CUT is not None:
+        return _REDU_CUT
+    src = Image.open(REDU_PATH).convert("RGBA")
+    sw, sh = src.size
+    crop = src.crop((int(sw * 0.300), int(sh * 0.042), int(sw * 0.725), int(sh * 0.950)))
+    w, h = crop.size
+    px = crop.load()
+    seen = bytearray(w * h)
+    q = deque()
+
+    def white(x, y):
+        r, g, b, a = px[x, y]
+        return r > 236 and g > 236 and b > 236
+
+    for x in range(w):
+        for y in (0, h - 1):
+            if not seen[y * w + x] and white(x, y):
+                seen[y * w + x] = 1
+                q.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            if not seen[y * w + x] and white(x, y):
+                seen[y * w + x] = 1
+                q.append((x, y))
+    while q:
+        x, y = q.popleft()
+        r, g, b, a = px[x, y]
+        px[x, y] = (r, g, b, 0)
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < w and 0 <= ny < h and not seen[ny * w + nx] and white(nx, ny):
+                seen[ny * w + nx] = 1
+                q.append((nx, ny))
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            if not a:
+                continue
+            if (x < int(w * 0.14) and y < int(h * 0.52)) or (
+                    y > int(h * 0.90) and max(r, g, b) - min(r, g, b) < 28 and max(r, g, b) > 135):
+                px[x, y] = (0, 0, 0, 0)
+    bbox = crop.getbbox()
+    _REDU_CUT = crop.crop(bbox) if bbox else crop
+    return _REDU_CUT
+
+
+def _redu_logo() -> Image.Image:
+    """Надпись «РУБИН БОТ» из исходной картинки, без белого фона."""
+    global _REDU_LOGO
+    if _REDU_LOGO is not None:
+        return _REDU_LOGO
+    src = Image.open(REDU_PATH).convert("RGBA")
+    sw, sh = src.size
+    src = src.crop((int(sw * 0.005), int(sh * 0.029), int(sw * 0.300), int(sh * 0.460)))
+    w, h = src.size
+    px = src.load()
+    seen = bytearray(w * h)
+    q = deque()
+
+    def white(x, y):
+        r, g, b, a = px[x, y]
+        return r > 238 and g > 238 and b > 238
+
+    for x in range(w):
+        for y in (0, h - 1):
+            if not seen[y * w + x] and white(x, y):
+                seen[y * w + x] = 1
+                q.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            if not seen[y * w + x] and white(x, y):
+                seen[y * w + x] = 1
+                q.append((x, y))
+    while q:
+        x, y = q.popleft()
+        r, g, b, a = px[x, y]
+        px[x, y] = (r, g, b, 0)
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < w and 0 <= ny < h and not seen[ny * w + nx] and white(nx, ny):
+                seen[ny * w + nx] = 1
+                q.append((nx, ny))
+    bbox = src.getbbox()
+    _REDU_LOGO = src.crop(bbox) if bbox else src
+    return _REDU_LOGO
+
+
+def _redu_grad(w: int, h: int, c1, c2) -> Image.Image:
+    col = Image.new("RGB", (1, h))
+    p = col.load()
+    for y in range(h):
+        k = y / max(1, h - 1)
+        p[0, y] = tuple(int(c1[i] + (c2[i] - c1[i]) * k) for i in range(3))
+    return col.resize((w, h), Image.BILINEAR).convert("RGBA")
+
+
+def _redu_glow(im: Image.Image, cx: int, cy: int, radius: int, color, alpha: int = 70) -> Image.Image:
+    ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    steps = 26
+    for i in range(steps, 0, -1):
+        r = radius * i / steps
+        a = int(alpha * (1 - i / steps) ** 1.6)
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color + (a,))
+    return Image.alpha_composite(im, ov)
+
+
+def _redu_pattern(im: Image.Image, style: str, accent, seed: int) -> Image.Image:
+    rnd = random.Random(seed)
+    w, h = im.size
+    ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    if style == "stars":
+        for _ in range(130):
+            x, y = rnd.randrange(w), rnd.randrange(h)
+            r = rnd.choice((1, 1, 2, 2, 3))
+            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, rnd.randint(30, 150)))
+        for _ in range(12):
+            x, y = rnd.randrange(w), rnd.randrange(h)
+            L = rnd.randint(7, 18)
+            d.line((x - L, y, x + L, y), fill=accent + (110,), width=1)
+            d.line((x, y - L, x, y + L), fill=accent + (110,), width=1)
+    elif style == "grid":
+        for x in range(0, w, 46):
+            d.line((x, 0, x, h), fill=(255, 255, 255, 13), width=1)
+        for y in range(0, h, 46):
+            d.line((0, y, w, y), fill=(255, 255, 255, 13), width=1)
+        for _ in range(14):
+            x, y = rnd.randrange(w), rnd.randrange(h)
+            d.ellipse((x - 26, y - 26, x + 26, y + 26), outline=accent + (55,), width=2)
+    elif style == "carbon":
+        for x in range(-h, w, 28):
+            d.line((x, 0, x + h, h), fill=(255, 255, 255, 9), width=9)
+        for x in range(-h, w, 56):
+            d.line((x, 0, x + h, h), fill=accent + (16,), width=2)
+    elif style == "waves":
+        for k in range(6):
+            pts = [(x, h * 0.24 + k * 52 + math.sin(x / 95 + k) * 16) for x in range(0, w, 10)]
+            d.line(pts, fill=accent + (24,), width=2)
+    elif style == "rays":
+        cx, cy = w * 0.5, -h * 0.2
+        for a in range(0, 360, 10):
+            r = math.radians(a)
+            d.line((cx, cy, cx + math.cos(r) * h * 1.6, cy + math.sin(r) * h * 1.6),
+                   fill=accent + (14,), width=2)
+    elif style == "bokeh":
+        for _ in range(34):
+            x, y = rnd.randrange(w), rnd.randrange(h)
+            r = rnd.randint(10, 60)
+            d.ellipse((x - r, y - r, x + r, y + r), fill=accent + (rnd.randint(8, 24),))
+    elif style == "aurora":
+        for k in range(4):
+            pts = [(x, h * 0.18 + k * 38 + math.sin(x / 130 + k * 1.7) * 36) for x in range(0, w, 8)]
+            d.line(pts, fill=accent + (22,), width=24)
+    else:
+        for _ in range(700):
+            x, y = rnd.randrange(w), rnd.randrange(h)
+            d.point((x, y), fill=(255, 255, 255, rnd.randint(5, 18)))
+    return Image.alpha_composite(im, ov)
+
+
+def _redu_accessory(im: Image.Image, model: str, seed: int) -> Image.Image:
+    """Уникальная «модель»: аксессуар поверх персонажа."""
+    rnd = random.Random(seed)
+    d = ImageDraw.Draw(im, "RGBA")
+    w, h = im.size
+    cx = int(w * 0.53)
+    hy = int(h * 0.19)
+    fy = int(h * 0.42)
+    name = str(model or "Стандартный")
+    if name in ("Золотой", "Платиновый", "Рубиновый"):
+        col = (255, 210, 90) if name == "Золотой" else ((225, 235, 255) if name == "Платиновый" else (255, 80, 110))
+        pts = [(cx - 72, hy), (cx - 72, hy - 38), (cx - 44, hy - 12), (cx - 18, hy - 48),
+               (cx + 12, hy - 12), (cx + 40, hy - 48), (cx + 68, hy - 10), (cx + 72, hy)]
+        d.polygon(pts, fill=col + (255,), outline=(20, 16, 10, 255))
+        d.rectangle((cx - 68, hy, cx + 68, hy + 14), fill=col + (255,), outline=(20, 16, 10, 255))
+        for x in (cx - 38, cx, cx + 38):
+            d.ellipse((x - 8, hy - 24, x + 8, hy - 8), fill=(200, 30, 60, 255))
+    elif name in ("Неоновый", "Кибер", "Теневой"):
+        col = (80, 240, 255) if name != "Теневой" else (255, 60, 80)
+        d.rounded_rectangle((cx - 96, fy - 22, cx + 96, fy + 26), 18,
+                            fill=(8, 10, 18, 235), outline=col + (255,), width=4)
+        d.line((cx - 80, fy + 2, cx + 80, fy + 2), fill=col + (180,), width=3)
+        d.line((cx - 60, fy - 10, cx - 20, fy - 2), fill=(255, 255, 255, 120), width=5)
+    elif name in ("Космический", "Призрачный", "Аврора"):
+        col = (180, 140, 255) if name != "Аврора" else (90, 255, 200)
+        d.ellipse((cx - 108, hy - 36, cx + 108, hy + 74), outline=col + (230,), width=7)
+        d.arc((cx - 136, hy + 10, cx + 136, hy + 86), 200, 340, fill=(255, 255, 255, 170), width=4)
+        if name == "Космический":
+            for _ in range(10):
+                sx, sy = rnd.randint(cx - 90, cx + 90), rnd.randint(hy - 20, hy + 60)
+                d.ellipse((sx - 2, sy - 2, sx + 2, sy + 2), fill=(255, 255, 255, 220))
+    elif name == "Зимний":
+        d.polygon([(cx - 80, hy + 8), (cx + 80, hy + 8), (cx + 34, hy - 64)],
+                  fill=(210, 30, 50, 255), outline=(30, 10, 15, 255))
+        d.rectangle((cx - 88, hy - 2, cx + 88, hy + 16), fill=(250, 250, 255, 255), outline=(30, 10, 15, 255))
+        d.ellipse((cx + 18, hy - 80, cx + 52, hy - 46), fill=(250, 250, 255, 255))
+    elif name == "Снежный":
+        for _ in range(14):
+            sx, sy = rnd.randint(cx - 100, cx + 100), rnd.randint(hy - 40, hy + 80)
+            r = rnd.randint(2, 5)
+            d.ellipse((sx - r, sy - r, sx + r, sy + r), fill=(220, 245, 255, 220))
+    elif name == "Сакура":
+        for a in range(0, 360, 30):
+            r = math.radians(a)
+            x = cx + math.cos(r) * 78
+            y = hy - 24 + math.sin(r) * 30
+            d.ellipse((x - 12, y - 12, x + 12, y + 12), fill=(255, 150, 190, 235),
+                      outline=(120, 20, 60, 200))
+    elif name == "Огненный":
+        for _ in range(16):
+            x = cx + rnd.randint(-100, 100)
+            y = hy + rnd.randint(-10, 60)
+            r = rnd.randint(3, 10)
+            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 120, 30, 120))
+    elif name == "Изумрудный":
+        d.polygon([(cx, hy - 50), (cx + 40, hy - 10), (cx, hy + 34), (cx - 40, hy - 10)],
+                  fill=(40, 220, 140, 240), outline=(10, 60, 40, 255))
+    return im
+
+
+def _redu_sig(n: dict, cutout: bool, prefix: str) -> str:
+    fields = (prefix, n.get("id"), int(n.get("level") or 1), int(n.get("art_no") or 0),
+              n.get("model") or "", n.get("background") or "", int(bool(cutout)), REDU_ART_VERSION)
+    return hashlib.md5("|".join(map(str, fields)).encode("utf-8")).hexdigest()[:12]
+
+
+def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
+    """Генерирует карточку Redo: фон, узор, модель и бирку с номером.
+
+    cutout=True — только персонаж с аксессуаром на прозрачном фоне.
+    Результат кэшируется в памяти и на диске.
+    """
+    if not _redu_ready():
+        return b""
+    model = str(n.get("model") or "Стандартный")
+    bg = bg_label(n.get("background") or "Чёрный бархат")
+    art_no = int(n.get("art_no") or n.get("id") or 0)
+    seed = int(n.get("art_seed") or n.get("id") or 1) * 97 + int(n.get("level") or 1) * 13 + art_no
+    sig = _redu_sig(n, cutout, prefix)
+    key = f"{prefix}:{sig}:{int(cutout)}"
+    hit = _REDU_ART_MEM.get(key)
+    if hit:
+        return hit
+    path = NFT_DIR / f"redu_{prefix}_{int(n.get('id') or 0)}_{sig}{'_cut' if cutout else ''}.png"
+    if path.is_file():
+        data = path.read_bytes()
+        _REDU_ART_MEM[key] = data
+        return data
+
+    char = _redu_cutout().copy()
+    if cutout:
+        char.thumbnail((520, 520), Image.LANCZOS)
+        char = _redu_accessory(char, model, seed)
+        pad = 18
+        im = Image.new("RGBA", (char.width + pad * 2, char.height + pad * 2), (0, 0, 0, 0))
+        im.alpha_composite(char, (pad, pad))
+    else:
+        W, H = 1000, 640
+        c1, c2, accent = REDU_PALETTES.get(bg, REDU_PALETTES["Чёрный бархат"])
+        im = _redu_grad(W, H, c1, c2)
+        im = _redu_glow(im, int(W * 0.18), int(H * 0.12), 330, accent, 55)
+        im = _redu_glow(im, int(W * 0.9), int(H * 0.8), 340, c1, 60)
+        im = _redu_pattern(im, REDU_PATTERNS.get(bg, "dust"), accent, seed)
+        d = ImageDraw.Draw(im, "RGBA")
+        d.rounded_rectangle((16, 16, W - 16, H - 16), 32, outline=accent + (210,), width=4)
+        d.rounded_rectangle((26, 26, W - 26, H - 26), 26, outline=(255, 255, 255, 24), width=1)
+        logo = _redu_logo().copy()
+        logo.thumbnail((250, 180), Image.LANCZOS)
+        im.alpha_composite(logo, (42, 30))
+        char.thumbnail((600, 500), Image.LANCZOS)
+        char = _redu_accessory(char, model, seed)
+        sh = Image.new("RGBA", (W, 170), (0, 0, 0, 0))
+        ImageDraw.Draw(sh).ellipse((W * 0.18, 20, W * 0.7, 140), fill=(0, 0, 0, 120))
+        sh = sh.filter(ImageFilter.GaussianBlur(18))
+        im.alpha_composite(sh, (0, H - 150))
+        im.alpha_composite(char, ((W - char.width) // 2, int(H * 0.88) - char.height))
+        d = ImageDraw.Draw(im, "RGBA")
+        d.rounded_rectangle((W - 286, 38, W - 42, 88), 25, fill=(0, 0, 0, 90),
+                            outline=accent + (120,), width=2)
+        d.text((W - 264, 51), f"RUBIN  #{art_no:04d}", font=_redu_font(True, 21),
+               fill=(255, 255, 255, 235))
+        tx, ty, tw, th = W - 336, H - 168, 286, 112
+        d.rounded_rectangle((tx, ty, tx + tw, ty + th), 24, fill=(6, 22, 58, 238),
+                            outline=(80, 170, 255, 255), width=4)
+        d.rounded_rectangle((tx + 8, ty + 8, tx + tw - 8, ty + th - 8), 18,
+                            outline=(130, 200, 255, 80), width=1)
+        d.ellipse((tx - 14, ty + th // 2 - 12, tx + 10, ty + th // 2 + 12),
+                  fill=(6, 22, 58, 255), outline=(80, 170, 255, 255), width=3)
+        d.line((tx - 24, ty + th // 2 - 6, tx - 4, ty + th // 2 - 18),
+               fill=(160, 210, 255, 200), width=3)
+        d.text((tx + 38, ty + 14), f"№ {art_no:04d}", font=_redu_font(True, 32),
+               fill=(255, 255, 255, 245))
+        d.text((tx + 40, ty + 58), model[:18], font=_redu_font(True, 21),
+               fill=(150, 215, 255, 255))
+        d.text((tx + 40, ty + 86), "RUBIN GIFT", font=_redu_font(True, 12),
+               fill=(120, 170, 230, 220))
+        # лёгкие уголки
+        for ax, ay, sx, sy in ((46, H - 46, 1, -1), (W - 46, H - 46, -1, -1)):
+            d.line((ax, ay, ax + 46 * sx, ay), fill=accent + (140,), width=3)
+            d.line((ax, ay, ax, ay + 26 * sy), fill=accent + (140,), width=3)
+    out = io.BytesIO()
+    im.save(out, "PNG", optimize=False, compress_level=3)
+    data = out.getvalue()
+    try:
+        NFT_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    except Exception:
+        log.debug("redu art cache write failed", exc_info=True)
+    if len(_REDU_ART_MEM) > 900:
+        _REDU_ART_MEM.clear()
+    _REDU_ART_MEM[key] = data
+    return data
+
+
+def redo_archive_v1():
+    """Одноразово переводит весь архив на Redo с дорогими фонами."""
+    if kv_get("redo_archive:v1"):
+        return
+    try:
+        rows = q("SELECT id FROM nft_archive")
+        for r in rows:
+            x("UPDATE nft_archive SET name=?, model=?, background=? WHERE id=?",
+              (f"Redo #{int(r['id']):04d}", random.choice([m[0] for m in MODELS]),
+               _premium_bg(int(r["id"])), r["id"]))
+        kv_set("redo_archive:v1", "1")
+        log.warning("Архив переведён на Redo: %s лотов", len(rows))
+    except Exception:
+        log.exception("redo_archive_v1")
+
+
 def wipe_non_redo_v1():
     """Одноразово удаляет все NFT, кроме Redo. Вызвано требованием владельца."""
     if kv_get("wipe_redo_v1"):
@@ -13181,23 +13592,12 @@ def fix_owner_rank():
 
 def png_nft(seed: int, title: str, photo: str = "", model: str = "",
             background: str = "", rarity: str = "common", level: int = 1) -> bytes:
-    """PNG карточки для Telegram. На диске кэш v8; SVG хранится рядом для превью в вебке."""
-    nid = int(seed)
-    png_path = FIN_NFT_DIR / f"nft_{nid}_v{FINAL_ART_VERSION}.png"
-    if png_path.is_file():
-        return png_path.read_bytes()
-    svg = svg_nft_art(nid, title, model, background, level)
-    try:
-        raw = png_from_svg(svg, 900)
-    except Exception:
-        return svg_bytes(svg)
-    try:
-        FIN_NFT_DIR.mkdir(parents=True, exist_ok=True)
-        png_path.write_bytes(raw)
-        _fin_svg_path(nid).write_text(svg, encoding="utf-8")
-    except Exception:
-        log.debug("nft cache write %s", nid, exc_info=True)
-    return raw
+    """Карточка Redo: данные берём из БД, чтобы бирка и модель были настоящими."""
+    row = q("SELECT * FROM nft_items WHERE id=?", (int(seed),), one=True)
+    if row:
+        return redu_art(row)
+    return redu_art({"id": int(seed), "name": title, "model": model or "Стандартный",
+                     "background": background or "Чёрный бархат", "rarity": rarity, "level": level})
 
 
 def nft_svg_for_web(nid: int, n: Optional[dict] = None) -> str:
@@ -13467,13 +13867,24 @@ def _nft_gmines_card(seed: int, title: str, model: str, background: str, rarity:
 
 def png_nft(seed: int, title: str, photo: str = "", model: str = "",
             background: str = "", rarity: str = "common", level: int = 1) -> bytes:
-    """Любой NFT показывается одной картинкой Redo — без рисования и генерации."""
-    return redu_card_png(level)
+    """Карточка Redo: данные берём из БД, чтобы бирка и модель были настоящими."""
+    row = q("SELECT * FROM nft_items WHERE id=?", (int(seed),), one=True)
+    if row:
+        return redu_art(row)
+    return redu_art({"id": int(seed), "name": title, "model": model or "Стандартный",
+                     "background": background or "Чёрный бархат", "rarity": rarity, "level": level})
 
 
 def make_nft_image(nid: int) -> Optional[bytes]:
-    """Генерация отключена: у всех NFT одна картинка Redo."""
-    return None
+    """Рисует и кэширует карточку Redo с моделью, фоном и номером."""
+    row = q("SELECT * FROM nft_items WHERE id=?", (int(nid),), one=True)
+    if not row:
+        return None
+    try:
+        return redu_art(row)
+    except Exception:
+        log.exception("make_nft_image %s", nid)
+        return None
 
 
 def migrate_nft_art() -> int:
@@ -14427,8 +14838,13 @@ def api_admin_nft_create(u, body):
             log.exception("admin nft image")
     if rarity in UPGRADE_RARITIES:
         x("UPDATE nft_items SET level=2 WHERE id=?", (nid,))
-    if not kv_get(f"nftpng:{nid}"):
-        make_nft_image(nid)
+    try:
+        art_no = int(body.get("art_no") or 0)
+    except (TypeError, ValueError):
+        art_no = 0
+    x("UPDATE nft_items SET art_no=?, art_seed=? WHERE id=?",
+      (art_no or nid, random.randint(1, 2_000_000_000), nid))
+    make_nft_image(nid)
     n = q("SELECT * FROM nft_items WHERE id=?", (nid,), one=True)
     return {"ok": True, "msg": f"NFT #{nid} создан", "item": nft_public(n)}
 
@@ -14721,22 +15137,40 @@ async def banner_asset(request: web.Request):
 
 
 async def nft_asset(request: web.Request):
-    """Все NFT отдают одну картинку Redo. Генерации и тяжёлого PIL здесь нет."""
-    if _redu_ready():
-        return web.Response(body=redu_card_png(1), content_type="image/png",
-                            headers={"Cache-Control": "public, max-age=604800"})
-    raise web.HTTPNotFound()
+    """Карточка Redo с фоном/моделью/биркой; ?cut=1 — только персонаж без фона."""
+    if not _redu_ready():
+        raise web.HTTPNotFound()
+    try:
+        nid = int(request.match_info["nid"])
+    except (TypeError, ValueError):
+        raise web.HTTPNotFound()
+    row = q("SELECT * FROM nft_items WHERE id=?", (nid,), one=True)
+    if not row:
+        raise web.HTTPNotFound()
+    cut = str(request.query.get("cut") or "").lower() in ("1", "true", "yes")
+    raw = redu_art(row, cutout=cut)
+    if not raw:
+        raise web.HTTPNotFound()
+    return web.Response(body=raw, content_type="image/png",
+                        headers={"Cache-Control": "no-cache" if cut else "public, max-age=604800"})
 
 async def archive_asset(request: web.Request):
-    """Превью лота NFT-архива: рисуется кодом, файлов не требует."""
+    """Лот архива: Redo с дорогим фоном."""
     try:
         aid = int(request.match_info["aid"])
         row = q("SELECT * FROM nft_archive WHERE id=?", (aid,), one=True)
         if not row:
             raise web.HTTPNotFound()
-        raw = png_nft(aid * 31 + 7, row["name"], row.get("photo") or "✨",
-                      row.get("model") or "", row.get("background") or "",
-                      row.get("rarity") or "common", 2)
+        item = dict(row)
+        item["id"] = aid
+        item["art_no"] = aid
+        item["level"] = max(2, int(item.get("level") or 2))
+        item["art_seed"] = aid
+        item["background"] = PREMIUM_BGS[aid % len(PREMIUM_BGS)]
+        if not item.get("model") or item.get("model") == "Стандартный":
+            item["model"] = [m[0] for m in MODELS][aid % len(MODELS)]
+        item["name"] = item.get("name") or f"Redo #{aid}"
+        raw = redu_art(item, prefix="arc")
         return web.Response(body=raw, content_type="image/png",
                             headers={"Cache-Control": "public, max-age=604800"})
     except (ValueError, TypeError):
@@ -14966,41 +15400,37 @@ def archive_count() -> int:
     return int(q("SELECT COUNT(*) c FROM nft_archive", one=True)["c"])
 
 
-PREMIUM_LOTS = [
-    ("Дух Нового года", "🎆", "epic", 1_000_000_000),
-    ("Ёлка-мультивселенная", "🌌", "epic", 850_000_000),
-    ("Золотой Дед Мороз", "👑", "epic", 700_000_000),
-    ("Северное сияние Prime", "🌠", "epic", 500_000_000),
-    ("Кибер-снеговик 2077", "🤖", "epic", 500_000_000),
-    ("Хрустальная ёлка", "🎄", "rare", 250_000_000),
-]
+PREMIUM_LOTS = []
+
+
+def _premium_bg(seed: int) -> str:
+    return PREMIUM_BGS[int(seed) % len(PREMIUM_BGS)]
 
 
 def archive_add(nft: dict, price: int = 0) -> None:
+    idx = archive_count() + 1
+    bg = bg_label(nft.get("background") or "")
+    if bg not in PREMIUM_BGS:
+        bg = _premium_bg(idx)
+    model = str(nft.get("model") or "").strip() or "Стандартный"
+    num = int(nft.get("art_no") or idx)
     x("INSERT INTO nft_archive(rarity,name,photo,model,background,price,created_at) VALUES(?,?,?,?,?,?,?)",
-      (nft["rarity"], nft["name"], nft.get("photo") or "🎁", nft.get("model") or "Стандартный",
-       nft.get("background") or "Обычный", int(price), now()))
+      (nft.get("rarity") or "epic", f"Redo #{num:04d}", nft.get("photo") or "🔷",
+       model, bg, int(price), now()))
 
 
 def archive_seed(n: int = 40) -> int:
-    """Наполняет NFT-архив, чтобы апгрейдер работал с первого дня."""
+    """Архив из Redo с дорогими фонами."""
     have = archive_count()
     if have >= n:
         return 0
     made = 0
-    per = max(2, n // len(RARITIES))
-    for rar in RARITIES:
-        for _ in range(per):
-            name, photo = random.choice(NFT_POOL[rar])
-            archive_add({"rarity": rar, "name": name, "photo": photo,
-                         "model": random.choice([m[0] for m in MODELS]),
-                         "background": random.choice([b[0] for b in BGS])})
-            made += 1
-    if not q("SELECT 1 FROM nft_archive WHERE price>=500000000", one=True):
-        for name, photo, rar, price in PREMIUM_LOTS:
-            archive_add({"rarity": rar, "name": name, "photo": photo,
-                         "model": "Космический", "background": "Галактика"}, price)
-            made += 1
+    for i in range(max(0, n - have)):
+        rar = "epic" if i % 4 == 0 else "rare"
+        price = (1_000_000_000 - (i % 6) * 120_000_000) if rar == "epic" else 300_000_000
+        archive_add({"rarity": rar, "model": random.choice([m[0] for m in MODELS]),
+                     "background": _premium_bg(i)}, price=price)
+        made += 1
     return made
 
 
@@ -15103,6 +15533,17 @@ def upg_chance(n: dict, bet: int = 0, extra: int = 0) -> int:
                + 5 * max(0, int(extra)))
 
 
+def make_redo_nft(uid: int, rarity: str = "epic", desc: str = "Выиграно в апгрейдере") -> int:
+    """Новый Redo с дорогим фоном и уникальной моделью."""
+    model = random.choices(MODELS, weights=[w for _, _, w in MODELS])[0][0]
+    bg = random.choice(PREMIUM_BGS)
+    nid = make_nft(uid, "Redo", rarity, "🔷", desc, model=model, background=bg)
+    x("UPDATE nft_items SET art_no=?, art_seed=? WHERE id=?",
+      (nid, random.randint(1, 2_000_000_000), nid))
+    make_nft_image(nid)
+    return nid
+
+
 def upg_spin(uid: int, ids, bet: int = 0, target: str = "", mode: str = "") -> dict:
     """Крутит апгрейдер. ids — до 5 NFT игрока, bet — донат RCOIN.
     mode: "nft" — выиграть можно только NFT; "coins" — только RCOIN;
@@ -15158,43 +15599,43 @@ def upg_spin(uid: int, ids, bet: int = 0, target: str = "", mode: str = "") -> d
         if not pool:
             pool = sorted(all_rows, key=lambda r: -int(r.get("price") or 0))[:12]
         if mode == "nft" and not lot and target in ("", "auto"):
-            # Режим «только NFT»: при пустом архиве рисуем свежую модель,
-            # чтобы победа никогда не превращалась в коины.
+            # Режим «только NFT»: всегда свежий Redo с дорогим фоном.
             rarity = random.choice(UPGRADE_RARITIES)
-            name, photo = random.choice(nft_pool(rarity))
-            v = nft_variant(random.randint(1, 10_000_000))
-            new_id = make_nft(uid, name, rarity, photo, "Выиграно в апгрейдере",
-                              model=v["model"], background=v["background"])
-            make_nft_image(new_id)
+            new_id = make_redo_nft(uid, rarity)
             x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
               (uid, ids[0], best["rarity"], "win", chance, now()))
             return {"ok": True, "win": True, "chance": chance, "nft_id": new_id,
-                    "name": name, "rarity": RARITY_NAME.get(rarity, rarity), "url": f"/nft/{new_id}?v=2"}
+                    "name": f"Redo #{new_id:04d}", "rarity": RARITY_NAME.get(rarity, rarity),
+                    "url": f"/nft/{new_id}?v={now()}"}
         if pool:
             pick = random.choice(pool)
             x("DELETE FROM nft_archive WHERE id=?", (pick["id"],))
-            new_id = make_nft(uid, pick["name"], pick["rarity"], pick["photo"], "Выиграно в апгрейдере",
-                              model=pick["model"], background=pick["background"])
+            model = str(pick.get("model") or "")
+            if model not in [m[0] for m in MODELS]:
+                model = random.choice([m[0] for m in MODELS])
+            bg = bg_label(pick.get("background") or "")
+            if bg not in PREMIUM_BGS:
+                bg = random.choice(PREMIUM_BGS)
+            new_id = make_nft(uid, "Redo", pick["rarity"], "🔷", "Выиграно в апгрейдере",
+                              model=model, background=bg)
+            x("UPDATE nft_items SET art_no=?, art_seed=? WHERE id=?",
+              (new_id, random.randint(1, 2_000_000_000), new_id))
             make_nft_image(new_id)
             x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
               (uid, ids[0], best["rarity"], "win", chance, now()))
             return {"ok": True, "win": True, "chance": chance, "nft_id": new_id,
-                    "name": pick["name"], "rarity": RARITY_NAME.get(pick["rarity"], pick["rarity"]),
-                    "url": f"/nft/{new_id}"}
+                    "name": f"Redo #{new_id:04d}", "rarity": RARITY_NAME.get(pick["rarity"], pick["rarity"]),
+                    "url": f"/nft/{new_id}?v={now()}"}
         # Архив пуст. В режиме «только NFT» выдаём свежую модель с чёрным фоном,
         # чтобы игрок никогда не получал коины вместо предмета.
         if mode == "nft":
             rarity = random.choice(UPGRADE_RARITIES)
-            name, photo = random.choice(nft_pool(rarity))
-            v = nft_variant(random.randint(1, 10_000_000))
-            new_id = make_nft(uid, name, rarity, photo, "Выиграно в апгрейдере",
-                              model=v["model"], background=v["background"])
-            make_nft_image(new_id)
+            new_id = make_redo_nft(uid, rarity)
             x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
               (uid, ids[0], best["rarity"], "win", chance, now()))
             return {"ok": True, "win": True, "chance": chance, "nft_id": new_id,
-                    "name": name, "rarity": RARITY_NAME.get(rarity, rarity),
-                    "url": f"/nft/{new_id}"}
+                    "name": f"Redo #{new_id:04d}", "rarity": RARITY_NAME.get(rarity, rarity),
+                    "url": f"/nft/{new_id}?v={now()}"}
         coins = max(int(stake * 1.5), RARITY_BASE.get(best["rarity"], 50_000))
         over = add_coin(uid, coins)
         x("INSERT INTO upg_log(user_id,nft_id,rarity,result,chance,created_at) VALUES(?,?,?,?,?,?)",
@@ -15219,7 +15660,7 @@ def api_archive_state(u, body):
     for r in rows:
         items.append({"id": r["id"], "name": r["name"], "rarity": RARITY_NAME.get(r["rarity"], r["rarity"]),
                       "rt": r["rarity"], "value": nft_value(r), "level": r["level"],
-                      "model": r.get("model") or "", "url": f"/nft/{r['id']}?v={r['level']}"})
+                      "model": r.get("model") or "", "url": nft_public(r)["url"]})
     return {"ok": True, "archive": archive_count(), "stuck": upg_stuck(),
             "chance": UPG_CHANCE, "coin_chance": UPG_COIN_CHANCE, "pool": upg_pool(),
             "items": items,
@@ -15296,34 +15737,8 @@ def api_mining_collect(u, body):
 
 # ---------------------------- NFT ИЗ ФОТО (владелец) ----------------------------
 def _nft_photo_card(raw: bytes, title: str, rarity: str, seed: int = 0, level: int = 2) -> bytes:
-    """Фото-карточки отключены: любое NFT — Redo."""
+    """Старая фото-генерация удалена: любое NFT — Redo."""
     return redu_card_png(level)
-    w, h = 1280, 720
-    accent = NFT_RARITY_COLOR.get(rarity, (200, 190, 255))
-    src = Image.open(io.BytesIO(raw)).convert("RGB")
-    cover = src.copy()
-    scale = max(w / cover.width, h / cover.height)
-    cover = cover.resize((int(cover.width * scale) + 1, int(cover.height * scale) + 1), Image.LANCZOS)
-    cover = cover.crop(((cover.width - w) // 2, (cover.height - h) // 2,
-                        (cover.width - w) // 2 + w, (cover.height - h) // 2 + h))
-    im = cover.filter(ImageFilter.GaussianBlur(26))
-    im = ImageEnhance.Brightness(im).enhance(0.45)
-    im = im.convert("RGBA")
-    inner = min(h - 220, w - 260)
-    photo = src.copy()
-    scale = inner / max(photo.width, photo.height)
-    photo = photo.resize((max(1, int(photo.width * scale)), max(1, int(photo.height * scale))), Image.LANCZOS)
-    px, py = (w - photo.width) // 2, (h - photo.height) // 2 - 20
-    d = ImageDraw.Draw(im, "RGBA")
-    d.rounded_rectangle((px - 10, py - 10, px + photo.width + 10, py + photo.height + 10), 26,
-                        fill=(0, 0, 0, 120), outline=accent + (200,), width=3)
-    im.paste(photo, (px, py))
-    _nft_top_pills(im, int(seed) or int.from_bytes(hashlib.md5(raw[:4096]).digest()[:4], "big"))
-    _nft_bottom_labels(im, title, rarity, "Фото владельца", accent, level=level)
-    _nft_frame(im, rarity)
-    out = io.BytesIO()
-    im.convert("RGB").save(out, format="PNG", optimize=True)
-    return out.getvalue()
 
 
 async def _create_photo_nft(target_uid: int, photo, caption: str) -> Optional[int]:
