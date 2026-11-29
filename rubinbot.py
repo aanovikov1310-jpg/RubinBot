@@ -9844,6 +9844,40 @@ def card_keeper_take(uid: int, amount: int) -> bool:
     return spend(uid, int(amount))
 
 
+def card_merge_v1() -> int:
+    """Одноразово переносит старый отдельный баланс карты в основной."""
+    if kv_get("cardmerge:v1") == "1":
+        return 0
+    moved = 0
+    try:
+        rows = q("SELECT key,value FROM kv WHERE key LIKE 'card:%'")
+    except Exception:
+        log.exception("card_merge_v1")
+        return 0
+    for r in rows:
+        try:
+            d = json.loads(r["value"] or "{}")
+            keeper = int(d.get("keeper") or 0)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if keeper <= 0:
+            continue
+        try:
+            uid = int(str(r["key"]).split(":", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        add_coin(uid, keeper)
+        d.pop("keeper", None)
+        kv_set(r["key"], json.dumps(d))
+        moved += keeper
+    kv_set("cardmerge:v1", "1")
+    if moved:
+        log.info("card_merge_v1: перенесено %s RCOIN", moved)
+    return moved
+
+
+
+
 def card_buy_coins(uid: int) -> dict:
     d = card_get(uid)
     if d["owned"]:
@@ -15852,6 +15886,57 @@ async def avatar_asset(request: web.Request):
     if not name or not path.is_file():
         raise web.HTTPNotFound()
     return web.FileResponse(path, headers={"Cache-Control": "public, max-age=3600"})
+
+
+def _hex_rgb(c: str, fallback=(59, 130, 246)) -> tuple:
+    c = str(c or "").strip().lstrip("#")
+    if len(c) == 3:
+        c = "".join(ch * 2 for ch in c)
+    try:
+        return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def keeper_card_png(uid: int) -> bytes:
+    """PNG-карта для превью в балансе: цвет, имя, баланс и мини-модели."""
+    u = get_user(uid)
+    d = card_get(uid)
+    W, H = 1000, 620
+    base = _hex_rgb(d.get("color"), (59, 130, 246))
+    light = tuple(min(255, int(v + (255 - v) * 0.55)) for v in base)
+    dark = tuple(max(0, int(v * 0.35)) for v in base)
+    im = Image.new("RGBA", (W, H), base + (255,))
+    im = _redu_glow(im, int(W * 0.22), int(H * 0.10), 620, light, 120)
+    im = _redu_glow(im, int(W * 0.92), int(H * 0.98), 520, dark, 100)
+    d0 = ImageDraw.Draw(im, "RGBA")
+    d0.ellipse((int(W * 0.72), int(H * 0.10), int(W * 1.18), int(H * 0.92)),
+               outline=light + (45,), width=70)
+    d0.text((46, 38), "RUBIN KEEPER", font=_redu_font(True, 24), fill=(255, 255, 255, 230))
+    d0.text((48, 74), "CARD", font=_redu_font(True, 13), fill=(255, 255, 255, 150))
+    bal = fmt(int(u.get("balance_coin") or 0))
+    d0.text((46, 180), bal, font=_redu_font(True, 74), fill=(255, 255, 255, 255))
+    d0.text((50, 268), "RCOIN", font=_redu_font(True, 22), fill=(255, 255, 255, 190))
+    name = str(u.get("display_name") or u.get("username") or "Игрок")[:24]
+    d0.text((48, H - 116), name, font=_redu_font(True, 30), fill=(255, 255, 255, 245))
+    num = f"•••• {int(uid) % 10000:04d}"
+    d0.text((48, H - 72), num, font=_redu_font(True, 20), fill=(255, 255, 255, 150))
+    try:
+        items = (d.get("nfts") or [])[:3]
+        for i, it in enumerate(items):
+            row = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?",
+                    (int(it.get("id") or 0), uid), one=True)
+            if not row:
+                continue
+            char = _redu_model_sticker(row.get("model")) or _redu_cutout()
+            char = _redu_fit_height(char.copy(), 210)
+            px = W - 210 - (len(items) - 1 - i) * 88
+            im.alpha_composite(char, (px, H - char.height - 8))
+    except Exception:
+        log.debug("keeper card nfts", exc_info=True)
+    out = io.BytesIO()
+    im.convert("RGB").save(out, "PNG", optimize=True)
+    return out.getvalue()
 
 
 async def keeper_card_asset(request: web.Request):
