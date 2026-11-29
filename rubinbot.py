@@ -7850,6 +7850,7 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
   </section>
 <section id="profile" class="page">
     <div class="glass pad" id="cardWrap" style="margin-bottom:12px"><div class="sub">Rubin Keeper…</div></div>
+    <div class="glass pad" id="keeperBox" style="margin-bottom:12px"></div>
     <div class="glass hi pad">
       <div style="display:flex;gap:12px;align-items:center">
         <div class="ava" id="pAva" style="width:60px;height:60px;border-radius:19px;font-size:21px">?</div>
@@ -7967,6 +7968,16 @@ function go(p){
   if(p==='games') renderGames();
   if(p==='profile') cardLoad();
 }
+function keeperTop(add){
+  var el=document.getElementById('kpAmt');
+  var amt=el?parseInt(el.value,10):0;
+  if(!isFinite(amt)||amt<1){ toast('Введи сумму'); return; }
+  api(add?'card_topup':'card_withdraw', {amount:amt}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    cardLoad(); toast(add?'Карта пополнена':'Снято на баланс');
+  });
+}
 var MK=null;
 function marketLoad(){
   var box=document.getElementById('mkBox'); if(!box) return;
@@ -7976,12 +7987,13 @@ function marketLoad(){
     box.innerHTML='<div class="mkCard"><div class="mkArt"><img src="/redu" alt="Redo"></div>'
       +'<div class="mkInfo"><b>Redo</b><div class="sub">Свой номер, фон и модель</div>'
       +'<div class="mkPrice">'+fmt(j.price)+' RCOIN</div></div></div>'
-      +'<div class="rowz"><button class="btn" onclick="marketBuy()">Купить Redo</button></div>'
+      +'<div class="rowz"><button class="btn" onclick="marketBuy(\'balance\')">С баланса</button>'
+      +'<button class="btn ghost" onclick="marketBuy(\'keeper\')">С карты</button></div>'
       +'<p class="tiny">Осталось '+j.left+' из '+j.total+' · у тебя '+j.mine+'</p>';
   });
 }
-function marketBuy(){
-  api('market_redo', {}).then(function(j){
+function marketBuy(src){
+  api('market_redo', {source: src||'balance'}).then(function(j){
     if(!j.ok){ toast(j.err||'Не вышло'); return; }
     if(j.balance!=null) setBal(j.balance);
     confetti(40); toast('Redo твой'); marketLoad(); loadNfts();
@@ -8059,6 +8071,14 @@ function cardRender(){
     +'<div class="bcName">'+((ME&&ME.name)||'Игрок')+'</div>'
     +'<div class="bcNum" id="bcNum"></div>'+stickers+'</div>'
     +'<div class="bcColors">'+dots+'</div>';
+  var kb=document.getElementById('keeperBox');
+  if(kb){
+    kb.innerHTML='<div class="cardHead"><b>Баланс карты</b><span class="chip">'+fmt(CARD.keeper||0)+' RCOIN</span></div>'
+      +'<div class="betrow"><input id="kpAmt" type="number" inputmode="numeric" min="1" step="1000" placeholder="Сумма">'
+      +'<button class="mini" onclick="keeperTop(1)">Пополнить</button>'
+      +'<button class="mini" onclick="keeperTop(0)">Снять</button></div>'
+      +'<p class="tiny">С карты можно платить за Redo — как и с основного баланса.</p>';
+  }
   cardBind();
   cardNumAnim(document.getElementById('bcNum'), CARD.uid||0);
   var home=document.getElementById('cardHome');
@@ -9442,6 +9462,32 @@ def card_grant(uid: int) -> dict:
     return d
 
 
+def card_keeper(uid: int) -> int:
+    return int(card_get(uid).get("keeper") or 0)
+
+
+def card_keeper_add(uid: int, amount: int) -> bool:
+    d = card_get(uid)
+    if not d.get("owned"):
+        return False
+    d["keeper"] = int(d.get("keeper") or 0) + max(0, int(amount))
+    card_save(uid, d)
+    return True
+
+
+def card_keeper_take(uid: int, amount: int) -> bool:
+    d = card_get(uid)
+    if not d.get("owned"):
+        return False
+    k = int(d.get("keeper") or 0)
+    amount = int(amount)
+    if amount <= 0 or k < amount:
+        return False
+    d["keeper"] = k - amount
+    card_save(uid, d)
+    return True
+
+
 def card_buy_coins(uid: int) -> dict:
     d = card_get(uid)
     if d["owned"]:
@@ -9455,7 +9501,8 @@ def card_buy_coins(uid: int) -> dict:
 
 def api_card_state(u, body):
     d = card_get(u["user_id"])
-    d.update({"ok": True, "price_coins": CARD_PRICE_COINS, "price_stars": CARD_PRICE_STARS,
+    d.update({"ok": True, "keeper": int(d.get("keeper") or 0),
+              "price_coins": CARD_PRICE_COINS, "price_stars": CARD_PRICE_STARS,
               "all_colors": CARD_COLORS, "color_prices": CARD_COLOR_PRICES, "uid": u["user_id"]})
     return d
 
@@ -9488,6 +9535,41 @@ def api_market_web(u, body):
 
 def api_card_buy(u, body):
     return card_buy_coins(u["user_id"])
+
+
+def api_card_topup(u, body):
+    uid = u["user_id"]
+    if not card_get(uid).get("owned"):
+        return w_err("Сначала купи карту")
+    try:
+        amt = int(float(body.get("amount") or 0))
+    except (TypeError, ValueError):
+        return w_err("Введи сумму")
+    if amt < 1:
+        return w_err("Сумма должна быть больше нуля")
+    if not spend(uid, amt):
+        return w_err("Недостаточно RCOIN на основном балансе")
+    card_keeper_add(uid, amt)
+    d = card_get(uid)
+    return {"ok": True, "card": d, "keeper": d["keeper"]}
+
+
+def api_card_withdraw(u, body):
+    uid = u["user_id"]
+    d = card_get(uid)
+    if not d.get("owned"):
+        return w_err("Сначала купи карту")
+    try:
+        amt = int(float(body.get("amount") or 0))
+    except (TypeError, ValueError):
+        return w_err("Введи сумму")
+    if amt < 1:
+        return w_err("Сумма должна быть больше нуля")
+    if not card_keeper_take(uid, amt):
+        return w_err("На карте не хватает RCOIN")
+    add_coin(uid, amt)
+    d = card_get(uid)
+    return {"ok": True, "card": d, "keeper": d["keeper"]}
 
 
 def api_card_save(u, body):
@@ -9676,7 +9758,8 @@ async def start_web():
               "snowman_state": a_snowman_state, "snowman_collect": a_snowman_collect, "snowman_build": a_snowman_build,
               "web_coin": api_web_coin, "web_dice": api_web_dice, "web_mines": api_web_mines,
               "card_state": api_card_state, "card_buy": api_card_buy, "card_save": api_card_save,
-              "card_color": api_card_buy_color, "market_web": api_market_web, "mafia": api_mafia}
+              "card_color": api_card_buy_color, "market_web": api_market_web, "mafia": api_mafia,
+              "card_topup": api_card_topup, "card_withdraw": api_card_withdraw}
     routes.update({"trade_state": api_trade_state, "trade_buy": api_trade_buy,
                    "trade_sell": api_trade_sell, "it_state": api_it_state,
                    "it_task": api_it_task, "nft_state": api_nft_state, "nft_mint": api_nft_mint, "nft_set": api_nft_set,
@@ -10376,11 +10459,20 @@ def redo_edition_left() -> int:
     return max(0, REDO_EDITION - used)
 
 
-def redo_buy(uid: int) -> dict:
+def redo_buy(uid: int, source: str = "balance") -> dict:
     """Redo — NPC-коллекция строго на 500 экземпляров на весь бот."""
     if redo_edition_left() <= 0:
         return {"ok": False, "err": "Тираж Redo распродан: 500/500"}
     price = 25_000_000
+    if source == "keeper":
+        if not card_keeper_take(uid, price):
+            return {"ok": False, "err": f"На карте {fmt(card_keeper(uid))} RCOIN, нужно {fmt(price)}"}
+        n = market_admin_create(f"Redo #{REDO_EDITION - redo_edition_left() + 1}", "Космический",
+                                "Abyss Violet", "epic", uid)
+        x("UPDATE nft_items SET level=3 WHERE id=?", (n["id"],))
+        make_nft_image(n["id"])
+        n.update({"price": price, "left": redo_edition_left()})
+        return n
     u = get_user(uid)
     have = int(u["balance_coin"] or 0)
     arch = int(u.get("archive_coin") or 0)
@@ -10415,7 +10507,7 @@ def api_market_admin_create(u, body):
 
 
 def api_market_redo(u, body):
-    return redo_buy(u["user_id"])
+    return redo_buy(u["user_id"], str(body.get("source") or "balance"))
 
 
 
@@ -10440,6 +10532,14 @@ async def cb_market_redo(cb: CallbackQuery):
                                          n["rarity"], n["level"]),
                                  caption=nft_card(n), reply_markup=kb([btn("Открыть карточку", f"nft:v:{res['id']}", "nft")]))
 
+
+
+@dp.callback_query(F.data == "mk:redok")
+async def cb_market_redok(cb: CallbackQuery):
+    res = redo_buy(cb.from_user.id, "keeper")
+    if not res.get("ok"):
+        return await ans(cb, res.get("err") or "Не получилось", True)
+    await ans(cb, f"Redo #{res['id']} с карты. Осталось {res.get('left', 0)}", True)
 
 
 @dp.callback_query(F.data == "ny:open")
@@ -10892,6 +10992,7 @@ async def main():
     normalize_balances()
     reset_nft_collection_v8()
     fix_owner_rank()
+    wipe_non_redo_v1()
     migrate_nft_art()
     ensure_owner_nft()
     ar_restore()
@@ -13021,6 +13122,20 @@ def redu_card_png(level: int = 1) -> bytes:
     return out.getvalue()
 
 
+def wipe_non_redo_v1():
+    """Одноразово удаляет все NFT, кроме Redo. Вызвано требованием владельца."""
+    if kv_get("wipe_redo_v1"):
+        return
+    try:
+        n = q("SELECT COUNT(*) c FROM nft_items WHERE name NOT LIKE 'Redo%'", one=True)["c"]
+        x("DELETE FROM nft_items WHERE name NOT LIKE 'Redo%'")
+        x("UPDATE users SET balance_nft_id=0, profile_nft_id=0")
+        kv_set("wipe_redo_v1", "1")
+        log.warning("Удалено NFT не-Redo: %s", n)
+    except Exception:
+        log.exception("wipe_non_redo_v1")
+
+
 def fix_owner_rank():
     """Галочка владельца не должна превращаться в ADMIN ни при каких выдачах."""
     try:
@@ -14615,6 +14730,12 @@ async def nft_asset(request: web.Request):
             return web.Response(body=redu_card_png(int(row["level"] or 1)), content_type="image/png",
                                 headers={"Cache-Control": "no-cache"})
         if request.query.get("fmt") == "svg":
+            if str(row["name"] or "").lower().startswith("redo") and _redu_ready():
+                data = base64.b64encode(redu_card_png(int(row["level"] or 1))).decode()
+                return web.Response(
+                    text='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 900">'
+                         f'<image width="900" height="900" href="data:image/png;base64,{data}"/></svg>',
+                    content_type="image/svg+xml", headers={"Cache-Control": "no-cache"})
             return web.Response(text=nft_svg_for_web(nid, row), content_type="image/svg+xml",
                                 headers={"Cache-Control": "public, max-age=300"})
         png_data = kv_get(f"nftpng:{nid}")
