@@ -65,7 +65,7 @@ HAS_BUTTON_STYLE = "style" in _BTN_FIELDS
 HAS_BUTTON_ICON = "icon_custom_emoji_id" in _BTN_FIELDS
 
 # ============================ КОНФИГ ============================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9176453419:AAEuowOv46j48gHtdg4pwdBGGTyiwYqCWf4").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9176453419:AAHDk4D6NP_UiQiTy3REmuK4iftUlodTG38").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "5257618084") or 0)
 ADMIN_IDS = {OWNER_ID} | {int(v) for v in re.findall(r"\d+", os.getenv("ADMIN_IDS", "5257618084"))}
 ADMIN_IDS.discard(0)
