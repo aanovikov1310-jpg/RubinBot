@@ -109,7 +109,8 @@ WEBAPP_URL = _pub if _pub.startswith("https://") else ""
 TREASURY_START = int(os.getenv("TREASURY_START", "2000000000"))
 TRANSFER_COMMISSION = int(os.getenv("TRANSFER_COMMISSION", "15"))
 # Лимиты экономики: баланс упирается в потолок, излишек уходит в «Архив».
-MAX_BALANCE = int(os.getenv("MAX_BALANCE", "5000000000"))
+MAX_BALANCE = int(os.getenv("MAX_BALANCE", "10000000000"))   # 10ккк на балансе
+ARCHIVE_MAX = 90_000_000_000                                   # 90ккк в архиве, всего 100ккк
 MAX_BET = int(os.getenv("MAX_BET", "1000000000"))
 MAX_TRANSFER = int(os.getenv("MAX_TRANSFER", "1000000000"))
 REF_PERCENT = 2
@@ -933,8 +934,15 @@ def add_coin(uid: int, n: int) -> int:
         x("UPDATE users SET balance_coin=balance_coin+? WHERE user_id=?", (add, uid))
         ledger_add(uid, add, "начисление")
     if over:
-        x("UPDATE users SET archive_coin=archive_coin+? WHERE user_id=?", (over, uid))
-        ledger_add(uid, over, "в архив: сверх лимита баланса")
+        ar = q("SELECT archive_coin FROM users WHERE user_id=?", (uid,), one=True)
+        have = int(ar["archive_coin"] or 0) if ar else 0
+        to_arch = min(over, max(0, ARCHIVE_MAX - have))
+        if to_arch:
+            x("UPDATE users SET archive_coin=archive_coin+? WHERE user_id=?", (to_arch, uid))
+            ledger_add(uid, to_arch, "в архив: сверх лимита баланса")
+        burned = over - to_arch
+        if burned:
+            ledger_add(uid, 0, f"сгорело сверх архива: {burned}")
     return over
 
 
@@ -2479,6 +2487,7 @@ def main_kb(uid: int, private: bool) -> InlineKeyboardMarkup:
         [btn("Игры", "menu:games", "games"), btn("Профиль", "menu:profile", "profile")],
         [btn("Ивенты", "menu:events", "star"), btn("Склад", "menu:stash", "diamond")],
         [btn("Маркет", "menu:market", "market"), btn("Банк", "menu:bank", "bank")],
+        [btn("Rubin Keeper", "card:home", "nft")],
         [btn("Пополнить баланс", "bal:topup", "donate", style="success")],
         ([btn("Ежедневный 5×5", "menu:db5", "question"), btn("Заработать", "menu:earn", "balance")]
          if daily5_available(uid) else [btn("Заработать", "menu:earn", "balance")]),
@@ -3900,7 +3909,8 @@ async def cmd_buy_username(message: Message):
 
 
 # ============================ ДОНАТ (Telegram Stars) ============================
-DONATE_RATE = 10_000_000       # 1 ⭐ = 10 000 000 RCOIN
+DONATE_RATE = 1_000_000        # 1 ⭐ = 1 000 000 RCOIN
+KEEPER_DISCOUNT = 0.05          # оплата с карты Keeper — на 5% дешевле
 DONATE_MIN_STARS = 10          # минимум 10 ⭐ = 100 000 000 RCOIN
 
 
@@ -4913,7 +4923,11 @@ async def cb_nft(cb: CallbackQuery, state: FSMContext):
     if n["for_sale"] and act != "us":
         return await ans(cb, "Сначала сними NFT с продажи", True)
     if act == "up":
-        return await ans(cb, "Улучшения отключены", True)
+        ok, msg, _ = nft_upgrade(uid, int(nid))
+        if not ok:
+            return await ans(cb, msg, True)
+        await ans(cb, msg, True)
+        return await cb_nft(cb.model_copy(update={"data": f"nft:v:{nid}"}), state)
     if act == "us":
         x("UPDATE nft_items SET for_sale=0, sale_price=0 WHERE id=? AND owner_id=?", (n["id"], uid))
         n = q("SELECT * FROM nft_items WHERE id=?", (n["id"],), one=True)
@@ -9016,7 +9030,13 @@ function openNft(id){
   if(n) return paint(n);
   loadNfts().then(function(){ paint(findNft(id)); });
 }
-function upgradeNft(id){ toast('Улучшения отключены'); }
+function upgradeNft(id){
+  api('nft_upgrade',{id:id}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    toast(j.msg||'Улучшено'); NFTS=[]; loadNfts(); openNft(id);
+  });
+}
 function pinNft(id,target){ api('nft_set',{id:id,target:target}).then(function(j){ if(!j.ok) return toast(j.err||'Ошибка'); toast(j.msg||'Готово'); NFTS=[]; loadNfts(); boot(); }); }
 function archiveNft(id){ api('nft_to_archive',{id:id}).then(function(j){ if(!j.ok) return toast(j.err||'Ошибка'); toast('NFT в архиве'); closeModal(); NFTS=[]; loadNfts(); }); }
 
@@ -11403,6 +11423,7 @@ def redo_buy(uid: int, source: str = "balance") -> dict:
         return {"ok": False, "err": "Тираж Redo распродан: 500/500"}
     price = 25_000_000
     if source == "keeper":
+        price = int(price * (1 - KEEPER_DISCOUNT))
         if not card_keeper_take(uid, price):
             return {"ok": False, "err": f"На карте {fmt(card_keeper(uid))} RCOIN, нужно {fmt(price)}"}
         kv_set("redo:used", str(REDO_EDITION - redo_edition_left() + 1))
@@ -11828,7 +11849,39 @@ def card_kb(uid: int) -> InlineKeyboardMarkup:
                btn("Пополнить Stars", "card:top:stars", "star", style="success")],
               [btn("Вывести на баланс", "card:wd", "balance")],
               [btn("Скины", "card:skins", "nft"), btn("Обновить", "card:home", "rubin")],
+              [btn("На баланс" if not card_get(uid).get("balance") else "Снять с баланса", "card:pin", "nft")],
               [btn("Назад", "menu:main", "door")])
+
+
+RAKE_PERCENT = 0.05
+RAKE_MIN = 1_000
+
+
+def rake_state(uid: int) -> dict:
+    last = int(kv_get(f"rake:last:{uid}") or 0)
+    row = q("SELECT COALESCE(SUM(bet_amount - win_amount),0) s FROM bet_history "
+            "WHERE user_id=? AND created_at>? AND bet_amount>win_amount", (uid, last), one=True)
+    lost = int(row["s"] or 0)
+    return {"lost": lost, "pay": int(lost * RAKE_PERCENT), "last": last}
+
+
+@dp.message(Command("рейк","rake","рейкбек"))
+async def cmd_rake(message: Message):
+    """Рейкбек: 5% от проигранного с прошлого получения."""
+    uid = message.from_user.id
+    ensure_user(message.from_user)
+    st = rake_state(uid)
+    if st["pay"] < RAKE_MIN:
+        return await message.reply(box("💸 РЕЙКБЕК",
+            f"Проиграно с прошлого раза: <b>{fmt(st['lost'])}</b> RCOIN",
+            f"К возврату: <b>{fmt(st['pay'])}</b> RCOIN",
+            f"Минимум к выплате: {fmt(RAKE_MIN)} RCOIN"))
+    add_coin(uid, st["pay"])
+    kv_set(f"rake:last:{uid}", str(now()))
+    await message.reply(box("💸 РЕЙКБЕК ВЫПЛАЧЕН",
+                            f"5% от {fmt(st['lost'])} RCOIN",
+                            f"Зачислено: <b>+{fmt(st['pay'])}</b> RCOIN",
+                            f"Баланс: {fmt(get_user(uid)['balance_coin'])} RCOIN"))
 
 
 @dp.message(Command("tech","техперерыв"))
@@ -11887,6 +11940,20 @@ async def cb_card_home(cb: CallbackQuery):
     await cb.message.answer_photo(BufferedInputFile(keeper_card_png(uid), filename="keeper.png"),
                                   caption=card_caption(uid), reply_markup=card_kb(uid))
     await ans(cb)
+
+
+@dp.callback_query(F.data == "card:pin")
+async def cb_card_pin(cb: CallbackQuery):
+    uid = cb.from_user.id
+    d = card_get(uid)
+    if not d.get("owned"):
+        return await ans(cb, "Сначала купи карту", True)
+    d["balance"] = not bool(d.get("balance"))
+    d["balance_at"] = now()
+    card_save(uid, d)
+    await cb.message.answer_photo(BufferedInputFile(keeper_card_png(uid), filename="keeper.png"),
+                                  caption=card_caption(uid), reply_markup=card_kb(uid))
+    await ans(cb, "Карта в балансе" if d["balance"] else "Карта снята с баланса")
 
 
 @dp.callback_query(F.data == "card:top:coins")
@@ -14846,11 +14913,6 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
     cutout=True — только персонаж с аксессуаром на прозрачном фоне.
     Результат кэшируется в памяти и на диске.
     """
-    if not cutout:
-        raw = gift_base_png()
-        if raw and (str(n.get("name") or "").startswith("Redo")
-                    or str(n.get("model") or "Стандартный") in ("", "Стандартный")):
-            return raw
     model = str(n.get("model") or "Стандартный")
     bg = bg_label(n.get("background") or "Чёрный бархат")
     art_no = int(n.get("art_no") or n.get("id") or 0)
@@ -15423,19 +15485,23 @@ def balance_public_url(uid: int) -> str:
     if not WEBAPP_URL:
         return ""
     try:
+        card = card_get(uid)
         nid = int(get_user(uid).get("balance_nft_id") or 0)
         if nid and q("SELECT id FROM nft_items WHERE id=? AND owner_id=?", (nid, uid), one=True):
-            return f"{WEBAPP_URL}/nft/{nid}"
-        if card_get(uid).get("owned"):
-            return f"{WEBAPP_URL}/cpng/{uid}.png"
+            return f"{WEBAPP_URL}/nft/{nid}?v={now()}"
+        if card.get("owned"):
+            v = int(card.get("balance_at") or 0)
+            return f"{WEBAPP_URL}/cpng/{uid}.png?v={v}"
     except Exception:
         log.debug("balance public url", exc_info=True)
     return ""
 
 
 def balance_png(uid: int) -> bytes:
-    """Картинка баланса: NFT, закреплённый в балансе, иначе своя карта Keeper."""
+    """Картинка баланса: закреплённая карта, иначе NFT или карта Keeper."""
     try:
+        if card_get(uid).get("balance"):
+            return keeper_card_png(uid)
         nid = int(get_user(uid).get("balance_nft_id") or 0)
         if nid:
             row = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (nid, uid), one=True)
@@ -15469,7 +15535,7 @@ async def send_balance(message: Message, uid: int):
 
 
 # Пополнение: 1 ⭐ = DONATE_RATE RCOIN, деньги сразу на баланс и на карту (один счёт).
-TOPUP_PACKS = [(100_000_000, 10), (500_000_000, 50), (1_000_000_000, 100)]
+TOPUP_PACKS = [(10_000_000, 10), (100_000_000, 100), (500_000_000, 500)]
 
 
 def topup_view() -> Tuple[str, InlineKeyboardMarkup]:
@@ -16281,7 +16347,14 @@ def api_nft_state(u, body):
 
 
 def api_nft_upgrade(u, body):
-    return w_err("Улучшения отключены")
+    try:
+        nid = int(body.get("id") or 0)
+    except (TypeError, ValueError):
+        return w_err("NFT не найден")
+    ok, msg, n = nft_upgrade(u["user_id"], nid)
+    if not ok:
+        return w_err(msg)
+    return {"ok": True, "msg": msg, "balance": get_user(u["user_id"])["balance_coin"]}
 
 
 def api_cases_state(u, body):
