@@ -2640,6 +2640,18 @@ async def cb_menu(cb: CallbackQuery):
     if not fn:
         return await ans(cb, "Раздел недоступен", True)
     t, k = await fn(cb.from_user.id, cb.message.chat.type == "private")
+    if name == "market":
+        logo = buy_logo_png()
+        if logo:
+            try:
+                await cb.message.answer_photo(logo, caption=t, reply_markup=k)
+                try:
+                    await cb.message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+                return await ans(cb)
+            except Exception:
+                log.debug("market logo send failed", exc_info=True)
     await safe_edit(cb, t, k)
     await ans(cb)
 
@@ -2690,6 +2702,14 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
     if args == "topup":
         t, k = topup_view()
         return await message.reply(t, reply_markup=k)
+    if args == "card":
+        if card_get(uid).get("owned"):
+            return await message.reply_photo(BufferedInputFile(keeper_card_png(uid), filename="keeper.png"),
+                                             caption=card_caption(uid), reply_markup=card_kb(uid))
+        return await message.reply(box("RUBIN KEEPER", "Карта даёт отдельный счёт, скины и свои NFT.",
+                                       f"Цена: {fmt(CARD_PRICE_COINS)} RCOIN или {CARD_PRICE_STARS} Stars."),
+                                   reply_markup=kb([btn("Купить за RCOIN", "card:buy:coins", "diamond")],
+                                                   [btn("Купить за Stars", "card:buy:stars", "nft")]))
     if args:
         try_referral(uid, args.replace("ref_", ""))
     t, k = await v_main(uid, message.chat.type == "private")
@@ -3954,6 +3974,21 @@ async def on_paid(message: Message):
             await message.reply(box("🖥 <b>СЕРВЕР КУПЛЕН</b>", f"«{sv[1]}» на 30 дней",
                                     f"Доход: {fmt(sv[3])} RCOIN/сутки", "Забери добычу в разделе «Майнинг»"))
         return
+    if payload.startswith("cardstars:"):
+        try:
+            coins = int(payload.split(":", 1)[1])
+        except (IndexError, ValueError):
+            coins = 0
+        if coins <= 0:
+            coins = sp.total_amount * DONATE_RATE
+        if card_keeper_add(uid, coins):
+            await message.reply(box(f"{E('check')} <b>Карта пополнена!</b>",
+                                    f"💰 +{fmt(coins)} RCOIN на карту",
+                                    f"Всего на карте: {fmt(card_keeper(uid))} RCOIN"))
+        else:
+            add_coin(uid, coins)
+            await message.reply(box(f"{E('star')} <b>ПОПОЛНЕНИЕ</b>", f"💰 +{fmt(coins)} RCOIN"))
+        return
     if payload.startswith("card:"):
         card_grant(uid)
         await message.reply(box("RUBIN KEEPER", "Карта куплена — открой профиль веб-приложения."))
@@ -4603,8 +4638,7 @@ def nft_card(n: dict) -> str:
             f"💎 <b>Цена:</b> {price} RCOIN\n"
             f"⚜ <b>Владелец:</b> {nft_owner_line(n)}\n"
             f"📈 <b>Статус:</b> {lane}" + (f" · {' · '.join(pins)}" if pins else "") + "\n"
-            f"🎭 <b>Модель:</b> {model_badge(n.get('model') or 'Стандартный')} · <b>Фон:</b> {esc(bg_label(n.get('background')))}\n"
-            f"📊 <b>Уровень:</b> {int(n.get('level') or 1)}/10")
+            "🎁 <b>Тип:</b> Коллекционный подарок")
     return box(head, f"{rar_ico} <b>Редкость: {rar_name}</b>")
 
 
@@ -4814,7 +4848,6 @@ async def cb_nft(cb: CallbackQuery, state: FSMContext):
                      btn("Убрать из профиля" if in_prof else "В профиль", f"nft:prof:{nid}", "profile",
                          style="danger" if in_prof else "success")])
         if not nft_is_infinite(n):
-            rows.insert(len(rows) - 1, [btn(f"⚡ Улучшить ({fmt(nft_upgrade_cost(n))})", f"nft:up:{nid}")])
             rows.insert(len(rows) - 1, [btn("Название (50к)", f"nft:rn:{nid}"), btn("Фото (50к)", f"nft:ph:{nid}")])
         await safe_edit(cb, nft_card(n), kb(*rows))
         return await ans(cb)
@@ -4830,11 +4863,7 @@ async def cb_nft(cb: CallbackQuery, state: FSMContext):
     if n["for_sale"] and act != "us":
         return await ans(cb, "Сначала сними NFT с продажи", True)
     if act == "up":
-        ok, msg, n2 = nft_upgrade(uid, int(nid))
-        if not ok:
-            return await ans(cb, msg, True)
-        await safe_edit(cb, box("⚡ <b>NFT УЛУЧШЕН!</b>", nft_card(n2)), kb([btn("Ещё раз", f"nft:v:{nid}")], [btn("К списку", "inv:nfts:0")]))
-        return await ans(cb, "⚡ " + msg)
+        return await ans(cb, "Улучшения отключены", True)
     if act == "us":
         x("UPDATE nft_items SET for_sale=0, sale_price=0 WHERE id=? AND owner_id=?", (n["id"], uid))
         n = q("SELECT * FROM nft_items WHERE id=?", (n["id"],), one=True)
@@ -4960,15 +4989,20 @@ async def v_market(uid: int, private: bool):  # MARKET_REDO_ONLY
     cnt = q("SELECT COUNT(*) n FROM nft_items WHERE owner_id=?", (uid,), one=True)["n"]
     left = redo_edition_left()
     price = 25_000_000
+    card = card_get(uid)
     t = box("МАРКЕТ",
             f"Баланс: <b>{fmt(u['balance_coin'])}</b> RCOIN · твоих NFT: <b>{cnt}</b>",
+            f"Карта: <b>{fmt(card_keeper(uid))}</b> RCOIN" if card.get("owned") else "",
             "",
             "<b>REDO</b> — коллекция из 500 экземпляров на весь бот.",
             f"Осталось: <b>{left}</b>/{REDO_EDITION} · цена <b>{fmt(price)}</b> RCOIN",
-            "Каждый экземпляр: отдельный номер, свой фон и своя модель.")
-    return t, kb([btn(f"Купить Redo · {fmt(price)}", "mk:redo", "nft")],
-                 [btn("Мой склад", "menu:stash", "diamond"), btn("Витрина", "inv:nfts:0", "nft")],
-                 [btn("База", "enter:menu", "door"), btn("Назад", "menu:main", "door")])
+            "Каждый экземпляр: готовая карточка и личный номер.")
+    rows = [[btn(f"Купить Redo · {fmt(price)}", "mk:redo", "nft")]]
+    if card.get("owned"):
+        rows.append([btn(f"Купить с карты · {fmt(price)}", "mk:redok", "diamond")])
+    rows.append([btn("Мой склад", "menu:stash", "diamond"), btn("Витрина", "inv:nfts:0", "nft")])
+    rows.append([btn("База", "enter:menu", "door"), btn("Назад", "menu:main", "door")])
+    return t, kb(*rows)
 
 
 reg_view("market", "маркет", "market")
@@ -7778,6 +7812,7 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 .bcDot.lock{opacity:.45;position:relative}
 .bcDot.lock:after{content:"";position:absolute;inset:7px;border-radius:50%;background:rgba(0,0,0,.55)}
 .mkArt img{width:100%;height:100%;object-fit:cover;border-radius:18px;display:block}
+.mkBanner{width:100%;border-radius:20px;display:block;margin-bottom:10px;box-shadow:0 14px 34px rgba(60,120,255,.35)}
 .tower-grid{display:flex;flex-direction:column;gap:7px;margin:12px 0}
 .tower-row{display:grid;gap:7px}
 .tower-cell{aspect-ratio:1;border-radius:14px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);color:#fff;font-size:22px;display:grid;place-items:center}
@@ -7860,9 +7895,9 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
     </div>
     <div class="glass pad" style="margin-top:10px">
       <div class="h"><h2>Как это работает</h2><span class="chip a">3 шага</span></div>
-      <p class="sub">Открой кейс — придёт модель с личным номером.</p>
-      <p class="sub" style="margin-top:5px">Улучши её — откроются фон, уникальная картинка и одна из двух редкостей.</p>
-      <p class="sub" style="margin-top:5px">Ставь NFT в апгрейдере или отправляй в архив.</p>
+      <p class="sub">Купи Redo в маркете — придёт готовая карточка с личным номером.</p>
+      <p class="sub" style="margin-top:5px">Поставь её в баланс или профиль, добавь на карту Keeper.</p>
+      <p class="sub" style="margin-top:5px">Продай, подари или отправь в архив — улучшений больше нет.</p>
     </div>
   </section>
 
@@ -7878,7 +7913,7 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 
   <section id="nft" class="page">
     <div class="glass pad">
-      <div class="h"><h2>Коллекция</h2><span class="chip" id="nftCount">0</span></div>
+      <div class="h"><h2>Инвентарь</h2><span class="chip" id="nftCount">0</span></div>
       <div class="rowz" style="margin-bottom:11px">
         <button class="btn green hide" id="mintBtn" onclick="mintNft()"><svg class="i sm"><use href="#i-spark"/></svg>Создать · 10 000</button>
         <button class="btn ghost hide" id="adminCreateBtn" onclick="openAdminCreate()"><svg class="i sm"><use href="#i-plus"/></svg>Кастом</button>
@@ -8173,7 +8208,7 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
     </div>
     <div class="glass pad" style="margin-top:10px">
       <div class="h"><h2>Правила</h2><span class="chip">честно</span></div>
-      <p class="sub">Модель с номером — без редкости. Улучшение открывает уникальную картинку и одну из двух редкостей, а админ может выдать редкость или кастомный NFT сразу. RCOIN — игровая валюта без реальной стоимости.</p>
+      <p class="sub">Коллекционный подарок Redo: готовая карточка и личный номер. Улучшений нет — карточка сразу финальная. RCOIN — игровая валюта без реальной стоимости.</p>
     </div>
   </section>
 </main>
@@ -8181,8 +8216,7 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 <nav class="nav">
   <button class="on" data-page="home" onclick="go('home')"><svg class="i"><use href="#i-home"/></svg>Главная</button>
   <button data-page="cases" onclick="go('cases')"><svg class="i"><use href="#i-gift"/></svg>Маркет</button>
-  <button data-page="nft" onclick="go('nft')"><svg class="i"><use href="#i-cards"/></svg>NFT</button>
-  <button data-page="upgrade" onclick="go('upgrade')"><svg class="i"><use href="#i-swap"/></svg>Апгрейд</button>
+  <button data-page="nft" onclick="go('nft')"><svg class="i"><use href="#i-cards"/></svg>Инвентарь</button>
   <button data-page="mining" onclick="go('mining')"><svg class="i"><use href="#i-mine"/></svg>Майнинг</button>
   <button data-page="games" onclick="go('games')"><svg class="i"><use href="#i-trophy"/></svg>Игры</button>
   <button data-page="profile" onclick="go('profile')"><svg class="i"><use href="#i-user"/></svg>Я</button>
@@ -8253,9 +8287,9 @@ function go(p){
   if(p==='tower') towerRender();
   if(p==='profile') cardLoad();
 }
-function cardTopup(){
-  var u = (ME&&ME.bot) ? ('https://t.me/'+ME.bot+'?start=topup') : '';
-  try { if(u) tg.openTelegramLink(u); else toast('Открой бота и напиши «донат»'); } catch(e){ toast('Открой бота и напиши «донат»'); }
+function cardTopupStars(){
+  var u = (ME&&ME.bot) ? ('https://t.me/'+ME.bot+'?start=card') : '';
+  try { if(u) tg.openTelegramLink(u); else toast('Открой бота и напиши /card'); } catch(e){ toast('Открой бота и напиши /card'); }
 }
 function keeperTop(add){
   var el=document.getElementById('kpAmt');
@@ -8281,8 +8315,9 @@ function marketLoad(){
   api('market_web', {}).then(function(j){
     if(!j.ok){ box.innerHTML='<p class="sub">Маркет недоступен</p>'; return; }
     MK=j;
-    box.innerHTML='<div class="mkCard"><div class="mkArt"><img src="/redu" alt="Redo"></div>'
-      +'<div class="mkInfo"><b>Redo</b><div class="sub">Свой номер, фон и модель</div>'
+    box.innerHTML='<img class="mkBanner" src="/buy" alt="Коллекционный подарок">'
+      +'<div class="mkCard"><div class="mkArt"><img src="/redu" alt="Redo"></div>'
+      +'<div class="mkInfo"><b>Redo</b><div class="sub">Личный номер · готовая карточка</div>'
       +'<div class="mkPrice">'+fmt(j.price)+' RCOIN</div></div></div>'
       +'<div class="rowz"><button class="btn" onclick="marketBuy(\'balance\')">С баланса</button>'
       +'<button class="btn ghost" onclick="marketBuy(\'keeper\')">С карты</button></div>'
@@ -8412,9 +8447,12 @@ function cardRender(){
     +'<div style="margin-top:6px">'+skinChips+'</div>';
   var kb=document.getElementById('keeperBox');
   if(kb){
-    kb.innerHTML='<div class="cardHead"><b>Баланс карты</b><span class="chip ok">'+fmt(CARD.keeper||0)+' RCOIN</span></div>'
-      +'<div class="rowz" style="margin-top:8px"><button class="btn green" onclick="cardTopup()">Пополнить карту</button></div>'
-      +'<p class="tiny">Карта привязана к основному балансу. «С баланса» и «С карты» — это один и тот же счёт, два способа оплаты.</p>';
+    kb.innerHTML='<div class="cardHead"><b>Счёт карты</b><span class="chip ok">'+fmt(CARD.keeper||0)+' RCOIN</span></div>'
+      +'<div class="betrow" style="margin-top:8px"><input id="kpAmt" type="number" inputmode="numeric" min="1000" step="1000" value="1000000" placeholder="Сумма">'
+      +'<button class="mini" onclick="keeperTop(true)">Пополнить</button>'
+      +'<button class="mini" onclick="keeperTop(false)">Вывести</button></div>'
+      +'<div class="rowz" style="margin-top:8px"><button class="btn ghost" onclick="cardTopupStars()">Пополнить Stars</button></div>'
+      +'<p class="tiny">Пополнение: RCOIN с баланса или Stars. Покупки «С карты» списывают с этого счёта.</p>';
   }
   cardBind();
   cardNumAnim(document.getElementById('bcNum'), CARD.uid||0);
@@ -8682,9 +8720,8 @@ function openCase(key){
     showSheet('<div style="text-align:center"><span class="chip a">'+safe(j.case)+'</span>'
       +'<img class="fullimg" src="'+safe(j.url)+'" alt="" style="margin:10px 0">'
       +'<h3>'+safe(j.name)+' <span class="chip">#'+j.id+'</span></h3>'
-      +'<p class="sub" style="margin-top:5px">Модель: '+safe(j.model)+' · фон и редкость откроются после улучшения</p>'
-      +'<button class="btn" style="margin-top:12px" onclick="closeModal();go(\'nft\')">'+icon('cards','sm')+'В коллекцию</button>'
-      +'<button class="btn ghost" style="margin-top:8px" onclick="closeModal();go(\'upgrade\')">'+icon('swap','sm')+'К апгрейду</button></div>');
+      +'<p class="sub" style="margin-top:5px">Коллекционный подарок · личный номер</p>'
+      +'<button class="btn" style="margin-top:12px" onclick="closeModal();go(\'nft\')">'+icon('cards','sm')+'В коллекцию</button></div>');
     NFTS=[]; loadNfts();
   });
 }
@@ -8696,7 +8733,7 @@ function loadNfts(){
     NFTS = j.items||[]; if(j.balance!=null) setBal(j.balance);
     $('nftCount').textContent = NFTS.length;
     var g=$('nftGrid');
-    if(!NFTS.length){ g.innerHTML='<div class="empty" style="grid-column:1/-1">Пусто. Открой кейс или создай NFT.</div>'; return; }
+    if(!NFTS.length){ g.innerHTML='<div class="empty" style="grid-column:1/-1">Пусто. Купи Redo в маркете.</div>'; return; }
     g.innerHTML = NFTS.map(function(n){
       var rk = n.rarity_key || 'common';
       return '<div class="nft" onclick="openNft('+n.id+')"><div class="im">'
@@ -8724,10 +8761,9 @@ function openNft(id){
       +'<button class="xb" onclick="closeModal()">'+icon('x','sm')+'</button></div>'
       +'<img class="fullimg" src="'+safe(n.url)+'" alt="">'
       +'<div class="stats"><div class="st"><span>Модель</span><b>'+safe(n.model)+'</b></div>'
-      +'<div class="st"><span>Редкость</span><b>'+safe(n.rarity)+'</b></div>'
-      +'<div class="st"><span>Уровень</span><b>'+n.level+'</b></div>'
+      +'<div class="st"><span>Тип</span><b>Подарок</b></div>'
+      +'<div class="st"><span>Номер</span><b>#'+n.id+'</b></div>'
       +'<div class="st"><span>Оценка</span><b>'+fmt(n.value)+'</b></div></div>'
-      +'<button class="btn green" style="margin-top:12px" onclick="upgradeNft('+n.id+')">'+icon('bolt','sm')+'Улучшить · '+fmt(n.upgrade_cost)+'</button>'
       +'<div class="rowz" style="margin-top:8px"><button class="btn ghost" onclick="pinNft('+n.id+',\'profile\')">'+icon('user','sm')+'В профиль</button>'
       +'<button class="btn ghost" onclick="pinNft('+n.id+',\'balance\')">'+icon('coin','sm')+'В баланс</button></div>'
       +'<button class="btn red" style="margin-top:8px" onclick="archiveNft('+n.id+')">'+icon('lock','sm')+'В NFT-архив</button></div>');
@@ -8735,22 +8771,7 @@ function openNft(id){
   if(n) return paint(n);
   loadNfts().then(function(){ paint(findNft(id)); });
 }
-function upgradeNft(id){
-  var b = document.querySelector('#sheet .btn.green');
-  if(b){ b.disabled=true; b.innerHTML='Улучшаем…'; }
-  api('nft_upgrade', {id:id}).then(function(j){
-    if(!j.ok){ toast(j.err||'Не удалось'); if(b){ b.disabled=false; b.innerHTML=icon('bolt','sm')+'Улучшить'; } return; }
-    if(j.balance!=null) setBal(j.balance);
-    NFTS=[]; loadNfts();
-    var it=j.item;
-    showSheet('<div style="text-align:center"><span class="chip a">УЛУЧШЕНИЕ</span>'
-      +'<img class="fullimg" src="'+safe(it.url)+'" alt="" style="margin:10px 0">'
-      +'<h3>'+safe(it.name)+' <span class="chip">#'+it.id+'</span></h3>'
-      +'<p class="sub" style="margin-top:5px">'+safe(it.rarity)+' · '+safe(it.model)+' · '+safe(it.background)+' · № '+it.art_no+' · уровень '+it.level+'</p>'
-      +'<button class="btn" style="margin-top:12px" onclick="closeModal()">Готово</button></div>');
-    haptic(); confetti(90); toast('Редкость: '+it.rarity);
-  });
-}
+function upgradeNft(id){ toast('Улучшения отключены'); }
 function pinNft(id,target){ api('nft_set',{id:id,target:target}).then(function(j){ if(!j.ok) return toast(j.err||'Ошибка'); toast(j.msg||'Готово'); NFTS=[]; loadNfts(); boot(); }); }
 function archiveNft(id){ api('nft_to_archive',{id:id}).then(function(j){ if(!j.ok) return toast(j.err||'Ошибка'); toast('NFT в архиве'); closeModal(); NFTS=[]; loadNfts(); }); }
 
@@ -9339,7 +9360,6 @@ var WEB_GAMES = [
   {id:'tower', name:'Башня', icon:'tower', desc:'9 этажей, мины и множитель', grad:'linear-gradient(140deg,#101a2e,#7c5cff)'},
   {id:'wheel', name:'Рулетка', icon:'crash', desc:'×2, ×4 и ×8 из пула', grad:'linear-gradient(140deg,#0d1418,#22d3a6)'},
   {id:'mafia', name:'Мафия', icon:'mafia', desc:'Роли в личку, ночь и город', grad:'linear-gradient(140deg,#141018,#c026d3)'},
-  {id:'bunker', name:'Бункер', icon:'bunker', desc:'Катастрофа и 5 мест', grad:'linear-gradient(140deg,#15120c,#eab308)'}
 ];
 var TW = null;
 function towerRender(){
@@ -9422,7 +9442,6 @@ function wgRes(html, win){
 }
 function openGame(id){
   if(id==='tower'){ go('tower'); towerRender(); return; }
-  if(id==='bunker'){ wgBunker(); return; }
   if(id==='mafia'){ mfOpen(); return; }
   haptic();
   WG.busy=false; WG.id=id;
@@ -9884,6 +9903,7 @@ def card_get(uid: int) -> dict:
     d.setdefault("nfts", [])
     d.setdefault("skin", "")
     d.setdefault("skins", [""])
+    d.setdefault("keeper", 0)
     return d
 
 
@@ -9901,24 +9921,30 @@ def card_grant(uid: int) -> dict:
 
 
 def card_keeper(uid: int) -> int:
-    """Баланс карты = основной баланс (один счёт, два способа оплаты)."""
+    """Баланс карты — отдельный счёт карты, пополняется RCOIN или Stars."""
     try:
-        return int(get_user(uid)["balance_coin"] or 0)
+        return int(card_get(uid).get("keeper") or 0)
     except Exception:
         return 0
 
 
 def card_keeper_add(uid: int, amount: int) -> bool:
-    if not card_get(uid).get("owned"):
+    d = card_get(uid)
+    if not d.get("owned"):
         return False
-    add_coin(uid, int(amount))
+    d["keeper"] = int(d.get("keeper") or 0) + int(amount)
+    card_save(uid, d)
     return True
 
 
 def card_keeper_take(uid: int, amount: int) -> bool:
-    if not card_get(uid).get("owned"):
+    d = card_get(uid)
+    amount = int(amount)
+    if not d.get("owned") or int(d.get("keeper") or 0) < amount:
         return False
-    return spend(uid, int(amount))
+    d["keeper"] = int(d.get("keeper") or 0) - amount
+    card_save(uid, d)
+    return True
 
 
 def card_buy_coins(uid: int) -> dict:
@@ -10011,16 +10037,46 @@ def api_card_buy(u, body):
 
 
 def api_card_topup(u, body):
-    return w_err("Карта привязана к основному балансу — отдельного пополнения нет")
+    """Перевод RCOIN с основного баланса на карту."""
+    uid = u["user_id"]
+    if not card_get(uid).get("owned"):
+        return w_err("Сначала купи карту")
+    try:
+        amount = int(body.get("amount") or 0)
+    except (TypeError, ValueError):
+        amount = 0
+    if amount <= 0:
+        return w_err("Введи сумму")
+    if not spend(uid, amount):
+        return w_err(f"На балансе {fmt(get_user(uid)['balance_coin'])} RCOIN")
+    card_keeper_add(uid, amount)
+    res = api_card_state(u, {})
+    res["balance"] = get_user(uid)["balance_coin"]
+    return res
 
 
 def api_card_withdraw(u, body):
-    return w_err("Карта привязана к основному балансу — снимать нечего")
+    """Вывод с карты обратно на основной баланс."""
+    uid = u["user_id"]
+    if not card_get(uid).get("owned"):
+        return w_err("Сначала купи карту")
+    try:
+        amount = int(body.get("amount") or 0)
+    except (TypeError, ValueError):
+        amount = 0
+    if amount <= 0:
+        return w_err("Введи сумму")
+    if not card_keeper_take(uid, amount):
+        return w_err(f"На карте {fmt(card_keeper(uid))} RCOIN")
+    add_coin(uid, amount)
+    res = api_card_state(u, {})
+    res["balance"] = get_user(uid)["balance_coin"]
+    return res
 
 
 def card_merge_v1():
-    """Переносит старый отдельный баланс карты на основной счёт (один кошелёк)."""
-    if kv_get("card:merge:v1"):
+    """Совместимость: карта снова хранит свой баланс, деньги больше не переносим."""
+    if kv_get("card:merge:v2"):
         return
     try:
         for r in q("SELECT key, value FROM kv WHERE key LIKE 'card:%'"):
@@ -10031,14 +10087,11 @@ def card_merge_v1():
                 continue
             if not isinstance(d, dict):
                 continue
-            old = int(d.get("keeper") or 0)
-            if old > 0:
-                add_coin(uid, old)
-            d["keeper"] = 0
             d["linked"] = True
+            d.setdefault("keeper", 0)
             card_save(uid, d)
-        kv_set("card:merge:v1", "1")
-        log.info("Баланс карт объединён с основным")
+        kv_set("card:merge:v2", "1")
+        log.info("Карты: отдельный баланс включён")
     except Exception:
         log.exception("card_merge_v1")
 
@@ -10061,8 +10114,8 @@ def keeper_card_png(uid: int) -> bytes:
     W, H = 1000, 620
     dark = _redu_mix(base, (0, 0, 0), 0.62)
     light = _redu_mix(base, (255, 255, 255), 0.55)
-    sig = hashlib.md5((f"{uid}|{u.get('balance_coin')}|{d.get('color')}|"
-                       f"{d.get('nfts')}|{d.get('skin')}|keeper:v3").encode()).hexdigest()[:10]
+    sig = hashlib.md5((f"{uid}|{d.get('keeper')}|{d.get('color')}|"
+                       f"{d.get('nfts')}|{d.get('skin')}|keeper:v4").encode()).hexdigest()[:10]
     path = NFT_DIR / f"keeper_{uid}_{sig}.png"
     if path.is_file():
         return path.read_bytes()
@@ -10079,7 +10132,7 @@ def keeper_card_png(uid: int) -> bytes:
     dr.rounded_rectangle((18, 18, W - 18, H - 18), 36, outline=light + (120,), width=3)
     dr.text((48, 40), "RUBIN KEEPER", font=_nft_font(True, 30), fill=(255, 255, 255, 235))
     dr.text((50, 82), "BLACK COLLECTION", font=_nft_font(True, 14), fill=(255, 255, 255, 150))
-    bal = int(u.get("balance_coin") or 0)
+    bal = card_keeper(uid)
     dr.text((50, 150), f"{fmt(bal)}", font=_nft_font(True, 58), fill=(255, 255, 255, 245))
     dr.text((54, 220), "RCOIN", font=_nft_font(True, 20), fill=(255, 255, 255, 185))
     name = str(u.get("display_name") or u.get("first_name") or u.get("username") or "Игрок")[:22]
@@ -10358,6 +10411,7 @@ async def start_web():
     app.router.add_get("/banner", banner_asset)
     app.router.add_get("/logo", logo_asset)
     app.router.add_get("/redu", redu_asset)
+    app.router.add_get("/buy", buy_asset)
     app.router.add_get("/wall", wall_asset)
     app.router.add_get("/fan", mining_fan_asset)
     app.router.add_get("/emoji/{eid}", emoji_asset)
@@ -11155,6 +11209,11 @@ async def cb_market_redok(cb: CallbackQuery):
     if not res.get("ok"):
         return await ans(cb, res.get("err") or "Не получилось", True)
     await ans(cb, f"Redo #{res['id']} с карты. Осталось {res.get('left', 0)}", True)
+    n = q("SELECT * FROM nft_items WHERE id=?", (int(res["id"]),), one=True)
+    await cb.message.reply_photo(photo=f"{WEBAPP_URL}/nft/{int(res['id'])}?v={int(n['level'])}" if WEBAPP_URL else
+                                 png_nft(int(res["id"]), n["name"], n.get("photo") or "", n["model"], n["background"],
+                                         n["rarity"], n["level"]),
+                                 caption=nft_card(n), reply_markup=kb([btn("Открыть карточку", f"nft:v:{res['id']}", "nft")]))
 
 
 @dp.callback_query(F.data == "ny:open")
@@ -11494,15 +11553,17 @@ def card_caption(uid: int) -> str:
     skin = CARD_SKINS.get(str(d.get("skin") or ""), ("Без узора", 0))[0]
     color = CARD_COLOR_NAMES.get(str(d.get("color") or ""), "Синий")
     return box("RUBIN KEEPER",
-               f"Баланс: <b>{fmt(u.get('balance_coin') or 0)}</b> RCOIN",
+               f"На карте: <b>{fmt(card_keeper(uid))}</b> RCOIN",
+               f"На балансе: {fmt(u.get('balance_coin') or 0)} RCOIN",
                f"Цвет: {color} · Скин: {skin}",
-               "Баланс и карта — один счёт, два способа оплаты.")
+               "Карта — отдельный счёт: «С карты» в маркете.")
 
 
 def card_kb(uid: int) -> InlineKeyboardMarkup:
-    return kb([btn("Пополнить", "bal:topup", "donate", style="success")],
-              [btn("Скины", "card:skins", "nft")],
-              [btn("Обновить", "card:home", "rubin")],
+    return kb([btn("Пополнить RCOIN", "card:top:coins", "donate", style="success"),
+               btn("Пополнить Stars", "card:top:stars", "star", style="success")],
+              [btn("Вывести на баланс", "card:wd", "balance")],
+              [btn("Скины", "card:skins", "nft"), btn("Обновить", "card:home", "rubin")],
               [btn("Назад", "menu:main", "door")])
 
 
@@ -11534,6 +11595,82 @@ async def cb_card_home(cb: CallbackQuery):
     await cb.message.answer_photo(BufferedInputFile(keeper_card_png(uid), filename="keeper.png"),
                                   caption=card_caption(uid), reply_markup=card_kb(uid))
     await ans(cb)
+
+
+@dp.callback_query(F.data == "card:top:coins")
+async def cb_card_top_coins(cb: CallbackQuery, state: FSMContext):
+    uid = cb.from_user.id
+    if not card_get(uid).get("owned"):
+        return await ans(cb, "Сначала купи карту", True)
+    await ask(cb, state, "card_top",
+              f"Сколько RCOIN перевести с баланса на карту?\nБаланс: <b>{fmt(get_user(uid)['balance_coin'])}</b> RCOIN")
+
+
+@flow("card_top")
+async def f_card_top(m: Message, state: FSMContext, d, txt):
+    uid = m.from_user.id
+    n = parse_amount(txt)
+    if n <= 0:
+        return await m.reply("Введи положительную сумму.")
+    if not spend(uid, n):
+        await state.clear()
+        return await m.reply(f"{E('lock')} На балансе {fmt(get_user(uid)['balance_coin'])} RCOIN.")
+    card_keeper_add(uid, n)
+    await state.clear()
+    await m.reply_photo(BufferedInputFile(keeper_card_png(uid), filename="keeper.png"),
+                        caption=f"{E('check')} Карта пополнена на <b>+{fmt(n)}</b> RCOIN\n" + card_caption(uid),
+                        reply_markup=card_kb(uid))
+
+
+@dp.callback_query(F.data == "card:top:stars")
+async def cb_card_top_stars(cb: CallbackQuery):
+    uid = cb.from_user.id
+    if not card_get(uid).get("owned"):
+        return await ans(cb, "Сначала купи карту", True)
+    rows = [[btn(f"{fmt(coins)} RCOIN · {stars} ⭐", f"card:stars:{coins}")] for coins, stars in TOPUP_PACKS]
+    await safe_edit(cb, box("ПОПОЛНЕНИЕ КАРТЫ", "Звёзды идут сразу на счёт карты.",
+                            f"Курс: 1 ⭐ = {fmt(DONATE_RATE)} RCOIN"), kb(*rows))
+    await ans(cb)
+
+
+@dp.callback_query(F.data.startswith("card:stars:"))
+async def cb_card_stars_top(cb: CallbackQuery):
+    uid = cb.from_user.id
+    try:
+        coins = int(cb.data.split(":")[2])
+    except (IndexError, ValueError):
+        return await ans(cb, "Неверная сумма", True)
+    stars = max(DONATE_MIN_STARS, coins // DONATE_RATE)
+    if await stars_invoice(uid, stars, "Пополнение карты",
+                           f"{fmt(stars * DONATE_RATE)} RCOIN на карту Keeper", f"cardstars:{stars * DONATE_RATE}"):
+        await ans(cb, "Счёт отправлен")
+    else:
+        await ans(cb, "Не вышло", True)
+
+
+@dp.callback_query(F.data == "card:wd")
+async def cb_card_wd(cb: CallbackQuery, state: FSMContext):
+    uid = cb.from_user.id
+    if not card_get(uid).get("owned"):
+        return await ans(cb, "Сначала купи карту", True)
+    await ask(cb, state, "card_wd",
+              f"Сколько RCOIN вывести на баланс?\nНа карте: <b>{fmt(card_keeper(uid))}</b> RCOIN")
+
+
+@flow("card_wd")
+async def f_card_wd(m: Message, state: FSMContext, d, txt):
+    uid = m.from_user.id
+    n = parse_amount(txt)
+    if n <= 0:
+        return await m.reply("Введи положительную сумму.")
+    if not card_keeper_take(uid, n):
+        await state.clear()
+        return await m.reply(f"{E('lock')} На карте {fmt(card_keeper(uid))} RCOIN.")
+    add_coin(uid, n)
+    await state.clear()
+    await m.reply_photo(BufferedInputFile(keeper_card_png(uid), filename="keeper.png"),
+                        caption=f"{E('check')} Выведено на баланс <b>+{fmt(n)}</b> RCOIN\n" + card_caption(uid),
+                        reply_markup=card_kb(uid))
 
 
 @dp.callback_query(F.data == "card:skins")
@@ -13791,6 +13928,37 @@ if not REDU_PATH.is_file():
     REDU_PATH = Path(__file__).with_name("redu.png")
 
 
+def _asset_path(name: str) -> Path:
+    p = Path(__file__).with_name(name)
+    return p if p.is_file() else Path(__file__).with_name("assets") / name
+
+
+GIFT_BASE_PATH = _asset_path("gift_base.png")   # основное фото Redo/подарка
+BUY_LOGO_PATH = _asset_path("buy_logo.png")     # логотип покупки
+_GIFT_BASE_BYTES: Optional[bytes] = None
+_BUY_LOGO_BYTES: Optional[bytes] = None
+
+
+def gift_base_png() -> bytes:
+    global _GIFT_BASE_BYTES
+    if _GIFT_BASE_BYTES is None:
+        try:
+            _GIFT_BASE_BYTES = GIFT_BASE_PATH.read_bytes()
+        except OSError:
+            _GIFT_BASE_BYTES = b""
+    return _GIFT_BASE_BYTES
+
+
+def buy_logo_png() -> bytes:
+    global _BUY_LOGO_BYTES
+    if _BUY_LOGO_BYTES is None:
+        try:
+            _BUY_LOGO_BYTES = BUY_LOGO_PATH.read_bytes()
+        except OSError:
+            _BUY_LOGO_BYTES = b""
+    return _BUY_LOGO_BYTES
+
+
 def _redu_ready() -> bool:
     return REDU_PATH.is_file()
 
@@ -14359,6 +14527,11 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
     cutout=True — только персонаж с аксессуаром на прозрачном фоне.
     Результат кэшируется в памяти и на диске.
     """
+    if not cutout:
+        raw = gift_base_png()
+        if raw and (str(n.get("name") or "").startswith("Redo")
+                    or str(n.get("model") or "Стандартный") in ("", "Стандартный")):
+            return raw
     if not _redu_ready():
         return b""
     model = str(n.get("model") or "Стандартный")
@@ -14886,6 +15059,8 @@ def balance_text(uid: int) -> str:
             f"{E('lose')} Проиграно RCOIN: <b>{fmt(int(lost))}</b></blockquote>")
     if prem:
         text += f"\n💠 Premium: <b>{dur(prem)}</b> · шанс ×1.5 · бонус ×2"
+    if card_get(uid).get("owned"):
+        text += f"\n{E('nft')} Карта: <b>{fmt(card_keeper(uid))}</b> RCOIN"
     return text
 
 
@@ -14917,8 +15092,7 @@ def nft_public_url(url: str) -> str:
 
 def balance_kb(uid: int) -> InlineKeyboardMarkup:
     """Кнопки баланса: пополнение, бонусы и своя карта."""
-    rows = [[btn("Пополнить карту" if card_get(uid).get("owned") else "Пополнить баланс",
-                 "bal:topup", "donate", style="success")]]
+    rows = [[btn("Пополнить баланс", "bal:topup", "donate", style="success")]]
     if bonus_state(get_user(uid))[0]:
         rows.append([btn("Бонус", "bal:bonus", "donate", style="success")])
     if daily5_available(uid):
@@ -14964,8 +15138,8 @@ TOPUP_PACKS = [(100_000_000, 10), (500_000_000, 50), (1_000_000_000, 100)]
 def topup_view() -> Tuple[str, InlineKeyboardMarkup]:
     rows = [[btn(f"{fmt(coins)} RCOIN · {stars} ⭐", f"bal:top:{coins}")] for coins, stars in TOPUP_PACKS]
     rows.append([btn("Своя сумма", "don:stars", "donate")])
-    return box(f"{E('donate')} <b>Пополнение</b>",
-               "Деньги приходят на баланс и сразу на карту — это один счёт.",
+    return box(f"{E('donate')} <b>Пополнение баланса</b>",
+               "Деньги приходят на основной баланс. На карту — кнопка в /card.",
                f"Курс: 1 ⭐ = {fmt(DONATE_RATE)} RCOIN"), kb(*rows)
 
 
@@ -15770,14 +15944,7 @@ def api_nft_state(u, body):
 
 
 def api_nft_upgrade(u, body):
-    try:
-        nid = int(body.get("id", 0))
-    except (TypeError, ValueError):
-        return w_err("Неверный NFT")
-    ok, msg, n = nft_upgrade(u["user_id"], nid)
-    if not ok:
-        return {"ok": False, "err": msg}
-    return {"ok": True, "msg": msg, "item": nft_public(n), "balance": get_user(u["user_id"])["balance_coin"]}
+    return w_err("Улучшения отключены")
 
 
 def api_cases_state(u, body):
@@ -16136,9 +16303,22 @@ async def mining_fan_asset(request: web.Request):
 
 async def redu_asset(request: web.Request):
     """Фото Redo из assets/redu.png, отдаётся как есть."""
+    raw = gift_base_png()
+    if raw:
+        return web.Response(body=raw, content_type="image/png",
+                            headers={"Cache-Control": "public, max-age=604800, immutable"})
     if not _redu_ready():
         raise web.HTTPNotFound()
     return web.Response(body=redu_card_png(1), content_type="image/png",
+                        headers={"Cache-Control": "public, max-age=604800, immutable"})
+
+
+async def buy_asset(request: web.Request):
+    """Логотип покупки Redo (фото с коробкой и кнопкой «Купить»)."""
+    raw = buy_logo_png()
+    if not raw:
+        raise web.HTTPNotFound()
+    return web.Response(body=raw, content_type="image/png",
                         headers={"Cache-Control": "public, max-age=604800, immutable"})
 
 
@@ -16215,9 +16395,7 @@ async def keeper_card_asset(request: web.Request):
 
 
 async def nft_asset(request: web.Request):
-    """Карточка Redo с фоном/моделью/биркой; ?cut=1 — только персонаж без фона."""
-    if not _redu_ready():
-        raise web.HTTPNotFound()
+    """Карточка Redo; ?cut=1 — только персонаж без фона."""
     try:
         nid = int(request.match_info["nid"])
     except (TypeError, ValueError):
