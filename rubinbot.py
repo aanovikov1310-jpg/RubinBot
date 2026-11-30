@@ -875,6 +875,38 @@ def uname(u: Dict[str, Any], anon: bool = True) -> str:
     return esc(str(n))[:40]
 
 
+TECH_KEY = "tech:state"
+
+
+def tech_get() -> dict:
+    """Техперерыв: до какого времени закрыт бот и причина."""
+    try:
+        d = json.loads(kv_get(TECH_KEY) or "{}")
+    except Exception:
+        d = {}
+    until = int(d.get("until") or 0)
+    return {"until": until, "reason": str(d.get("reason") or ""), "left": max(0, until - now())}
+
+
+def tech_set(minutes: int, reason: str = "") -> dict:
+    until = now() + max(1, int(minutes)) * 60
+    kv_set(TECH_KEY, json.dumps({"until": until, "reason": re.sub(r"<[^>]+>", "", str(reason or ""))[:200]}))
+    return tech_get()
+
+
+def tech_off():
+    kv_set(TECH_KEY, "{}")
+
+
+def _parse_minutes(raw: str) -> int:
+    m = re.match(r"^\s*(\d+)\s*(м|мин|m|ч|h|час[а-я]*)?", str(raw or "").lower())
+    if not m:
+        return 0
+    n = int(m.group(1))
+    unit = (m.group(2) or "").strip()
+    return n * 60 if unit in ("ч", "h") or unit.startswith("час") else n
+
+
 def is_admin(uid: int) -> bool:
     if uid in ADMIN_IDS:
         return True
@@ -1176,6 +1208,21 @@ class Guard(BaseMiddleware):
                         await st.clear()
                 except Exception:
                     pass
+        if tu.id == OWNER_ID:
+            return await handler(event, data)
+        tech = tech_get()
+        if tech["left"] > 0 and not is_admin(tu.id):
+            txt = (f"🛠 <b>ТЕХПЕРЕРЫВ</b>\n⏳ Осталось: {dur(tech['left'])}\n"
+                   f"📝 Причина: {tech['reason'] or '—'}")
+            if is_cb:
+                await ans(event, "Техперерыв — скоро вернёмся", True)
+                try:
+                    await event.message.answer(txt)
+                except Exception:
+                    pass
+            elif event.chat.type == "private":
+                await event.reply(txt)
+            return
         if is_admin(tu.id):
             return await handler(event, data)
         u = get_user(tu.id)
@@ -1724,6 +1771,8 @@ def climb_mult(cols: int, b: int, k: int) -> float:
 def climb_start(uid: int, bet: int, kind: str, b: int = 1) -> int:
     if kind == "tower":
         cols, levels = 5, 9
+    elif kind == "ladder":
+        cols, levels = 3, 10
     elif kind == "gems":
         cols, levels = 3, 7
     else:
@@ -1801,7 +1850,7 @@ def climb_kb(sid: int, st: dict, over: bool = False) -> InlineKeyboardMarkup:
             rows.append(row)
     elif not over:
         ds = [btn(str(c + 1), f"cl:p:{sid}:{c}", "door", style="success") for c in range(cols)]
-        rows = [ds[:2], ds[2:]]
+        rows = [ds[:3], ds[3:]] if cols == 3 else [ds[:2], ds[2:]]
     if not over:
         if lvl:
             rows.append([btn(f"Забрать выигрыш ×{climb_mult(cols, st['b'], lvl):.2f}", f"cl:c:{sid}", "win", style="primary")])
@@ -1813,7 +1862,7 @@ def climb_kb(sid: int, st: dict, over: bool = False) -> InlineKeyboardMarkup:
 def climb_text(u, bet: int, st: dict, extra: str = "") -> str:
     lvl, levels, cols, b = len(st["picks"]), st["levels"], st["cols"], st["b"]
     tower = st["kind"] == "tower"
-    name = "БАШНЯ" if tower else "ПИРАМИДА"
+    name = {"tower": "БАШНЯ", "ladder": "ЛЕСТНИЦА"}.get(st["kind"], "ПИРАМИДА")
     nxt = [f"{k} • <b>x{climb_mult(cols, b, k):.2f}</b>" for k in range(lvl + 1, min(lvl + 5, levels) + 1)]
     lines = [f"{E('games' if tower else 'pyramid')} <b>{name} · {'начни игру!' if lvl == 0 else 'игра идёт'}</b>",
              f"👤 {uname(u)}", "┈┈┈┈┈┈┈┈┈┈┈┈", f"💣 Мин: {b}", f"💸 Ставка: {fmt(bet)} RCOIN"]
@@ -1831,7 +1880,7 @@ async def climb_cmd(m: Message, kind: str):
     p = m.text.lower().split()
     if len(p) < 2:
         ex = {"tower": "<code>башня 500</code> / <code>башня 500 2</code> (2 бомбы в ряду, 1-3)",
-              "ladder": "<code>лесница 500</code> — 4 кнопки в ряду",
+              "ladder": "<code>лестница 500</code> — 3 кнопки, 10 уровней",
               "gems": "<code>алмазы 500</code> — 3 кнопки в ряду"}.get(kind, "<code>пирамида 500</code> — 4 двери, 1 ловушка")
         await m.reply(usage(ex))
         return
@@ -2430,6 +2479,7 @@ def main_kb(uid: int, private: bool) -> InlineKeyboardMarkup:
         [btn("Игры", "menu:games", "games"), btn("Профиль", "menu:profile", "profile")],
         [btn("Ивенты", "menu:events", "star"), btn("Склад", "menu:stash", "diamond")],
         [btn("Маркет", "menu:market", "market"), btn("Банк", "menu:bank", "bank")],
+        [btn("Пополнить баланс", "bal:topup", "donate", style="success")],
         ([btn("Ежедневный 5×5", "menu:db5", "question"), btn("Заработать", "menu:earn", "balance")]
          if daily5_available(uid) else [btn("Заработать", "menu:earn", "balance")]),
     ]
@@ -2641,7 +2691,7 @@ async def cb_menu(cb: CallbackQuery):
         return await ans(cb, "Раздел недоступен", True)
     t, k = await fn(cb.from_user.id, cb.message.chat.type == "private")
     if name == "market":
-        logo = buy_logo_png()
+        logo = gift_base_png()
         if logo:
             try:
                 await cb.message.answer_photo(logo, caption=t, reply_markup=k)
@@ -7037,7 +7087,11 @@ def a_me(u, body):
     stats = q("SELECT COUNT(*) n, SUM(CASE WHEN is_win=1 THEN 1 ELSE 0 END) w, SUM(CASE WHEN bet_amount>win_amount THEN bet_amount-win_amount ELSE 0 END) lost FROM bet_history WHERE user_id=?", (uid,), one=True)
     bid = int(u.get("balance_nft_id") or 0)
     pid = int(u.get("profile_nft_id") or 0)
-    return {"ok": True, "name": re.sub(r"<[^>]+>", "", uname(u, False)), "id": uid,
+    tech = tech_get()
+    if uid == OWNER_ID:
+        tech = {"left": 0, "reason": ""}
+    return {"ok": True, "tech_left": tech["left"], "tech_reason": tech["reason"],
+            "tech_until": tech["until"], "name": re.sub(r"<[^>]+>", "", uname(u, False)), "id": uid,
             "balance": u["balance_coin"], "rbp": u["balance_point"], "games": stats["n"] or 0,
             "wins": u["total_wins"] or stats["w"] or 0, "lost": int(stats["lost"] or 0),
             "rank": u["rank_title"] or "Новичок",
@@ -7812,7 +7866,19 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 .bcDot.lock{opacity:.45;position:relative}
 .bcDot.lock:after{content:"";position:absolute;inset:7px;border-radius:50%;background:rgba(0,0,0,.55)}
 .mkArt img{width:100%;height:100%;object-fit:cover;border-radius:18px;display:block}
-.mkBanner{width:100%;border-radius:20px;display:block;margin-bottom:10px;box-shadow:0 14px 34px rgba(60,120,255,.35)}
+.techOv{position:fixed;inset:0;z-index:9999;display:none;place-items:center;padding:20px;
+  background:radial-gradient(circle at 50% 20%,#1a1030,#08060f 75%);text-align:center}
+.techOv.on{display:grid}
+.techBox{max-width:420px}
+.techIco{width:84px;height:84px;margin:0 auto 14px;border-radius:24px;display:grid;place-items:center;font-size:40px;
+  background:linear-gradient(150deg,rgba(124,92,255,.45),rgba(79,139,255,.28));box-shadow:0 18px 44px rgba(124,92,255,.35)}
+.techT{font:900 22px/1.2 inherit;margin:0 0 8px}
+.techR{opacity:.85;margin:0 0 6px}
+.techLeft{font:900 28px/1 inherit;color:#a99cff;margin:10px 0 16px}
+.mkCover{border-radius:22px;overflow:hidden;margin-bottom:10px;border:1px solid var(--stroke2);box-shadow:0 16px 40px rgba(60,120,255,.30)}
+.mkCover img{width:100%;display:block}
+.mkLogo{width:58px;height:58px;border-radius:16px;overflow:hidden;flex:0 0 auto;border:1px solid var(--stroke2);box-shadow:0 8px 20px rgba(0,0,0,.35)}
+.mkLogo img{width:100%;height:100%;object-fit:cover;display:block}
 .tower-grid{display:flex;flex-direction:column;gap:7px;margin:12px 0}
 .tower-row{display:grid;gap:7px}
 .tower-cell{aspect-ratio:1;border-radius:14px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);color:#fff;font-size:22px;display:grid;place-items:center}
@@ -7824,6 +7890,13 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
 </style>
 </head>
 <body>
+<div class="techOv" id="techOv"><div class="techBox">
+  <div class="techIco">🛠</div>
+  <p class="techT">Техперерыв</p>
+  <p class="techR" id="techReason">Технические работы</p>
+  <div class="techLeft" id="techLeft">—</div>
+  <button class="btn" onclick="techGame()">Сыграть, пока ждём</button>
+</div></div>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
 <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10.5 9-7 9 7V20a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/></symbol>
 <symbol id="i-gift" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M5 12v8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-8M12 8v13"/><path d="M12 8S10.5 3 8 3a2.5 2.5 0 0 0 0 5m4 0c2 0 4-5 6.5-5a2.5 2.5 0 0 1 0 5z"/></symbol>
@@ -8315,8 +8388,8 @@ function marketLoad(){
   api('market_web', {}).then(function(j){
     if(!j.ok){ box.innerHTML='<p class="sub">Маркет недоступен</p>'; return; }
     MK=j;
-    box.innerHTML='<img class="mkBanner" src="/buy" alt="Коллекционный подарок">'
-      +'<div class="mkCard"><div class="mkArt"><img src="/redu" alt="Redo"></div>'
+    box.innerHTML='<div class="mkCover"><img src="/redu" alt="Redo"></div>'
+      +'<div class="mkCard"><div class="mkLogo"><img src="/buy" alt="Покупка"></div>'
       +'<div class="mkInfo"><b>Redo</b><div class="sub">Личный номер · готовая карточка</div>'
       +'<div class="mkPrice">'+fmt(j.price)+' RCOIN</div></div></div>'
       +'<div class="rowz"><button class="btn" onclick="marketBuy(\'balance\')">С баланса</button>'
@@ -8661,11 +8734,183 @@ function wgBunkerRender(last){
   wgSheet('Бункер · против ботов', body+'<div id="wgRes" class="wg-res"></div>');
   if(BG_.over) confetti(30);
 }
+function techOverlay(j){
+  var el=document.getElementById('techOv'); if(!el) return;
+  if(!j || !(j.tech_left>0)){ el.classList.remove('on'); return; }
+  techStop();
+  el.classList.add('on');
+  document.getElementById('techReason').textContent = j.tech_reason || 'Технические работы';
+  var end = Date.now() + (j.tech_left||0)*1000;
+  window._techEnd = end;
+  function tick(){
+    var left = Math.max(0, Math.floor((window._techEnd - Date.now())/1000));
+    var h = Math.floor(left/3600), m = Math.floor(left%3600/60), sec = left%60;
+    document.getElementById('techLeft').textContent =
+      (h? h+' ч ':'') + (m? m+' мин ':'') + sec + ' с';
+    if(left<=0){ el.classList.remove('on'); return; }
+    window._techTimer = setTimeout(tick, 1000);
+  }
+  tick();
+}
+function techStop(){ if(window._techTimer){ clearTimeout(window._techTimer); window._techTimer=null; } }
+var LD=null;
+function ladderOpen(){
+  if(LD && !LD.over){ ladderRender(); return; }
+  LD=null;
+  wgSheet('Лестница · 10 уровней',
+    '<p class="tiny" style="margin:2px 0 0">3 кнопки в ряду · мина одна · 10 уровней вверх</p>'
+    +'<div class="wg-row"><input class="inp" id="ldBet" inputmode="numeric" value="1000"></div>'
+    +'<div class="wg-row"><button class="btn" onclick="ladderStart()">Начать</button></div>'
+    +'<div id="ldBox"></div>');
+}
+function ladderBet(){
+  var el=document.getElementById('ldBet');
+  var v=el?parseInt(el.value,10):0;
+  return isFinite(v)&&v>0?v:1000;
+}
+function ladderStart(){
+  api('web_tower',{action:'start',bet:ladderBet(),bombs:1,kind:'ladder'}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    LD=j; if(j.balance!=null) setBal(j.balance); ladderRender();
+  });
+}
+function ladderRender(){
+  var box=document.getElementById('ldBox'); if(!box||!LD) return;
+  var cur=LD.picks.length?LD.picks[LD.picks.length-1]:-1;
+  var cells='';
+  for(var c=0;c<LD.cols;c++){
+    var cls='wg-btn'+(c===cur?' on':'');
+    cells+='<button class="'+cls+'" '+(LD.over?'disabled':'onclick="ladderPick('+c+')"')+'>'+(c===cur?'✓':(c+1))+'</button>';
+  }
+  var res = LD.over ? (LD.status==='lost'
+      ? '<div>💥 Мина. Ставка потеряна.</div>'
+      : '<div>Забрано: '+fmt(LD.payout)+' RCOIN</div>') : '';
+  box.innerHTML='<div class="mg-log"><div>Пройдено: '+LD.picks.length+' / '+LD.levels+'</div>'
+    +'<div>Множитель: x'+(LD.mult||1).toFixed(2)+' · дальше x'+(LD.next||1).toFixed(2)+'</div>'
+    +res+'</div><div class="wg-grid g3">'+cells+'</div>'
+    +(!LD.over && LD.picks.length ? '<div class="wg-row"><button class="btn" onclick="ladderCash()">Забрать '+fmt(LD.payout)+'</button></div>' : '')
+    +(LD.over ? '<div class="wg-row"><button class="btn" onclick="ladderOpen()">Заново</button></div>' : '');
+  if(LD.over && LD.status!=='lost') confetti(20);
+}
+function ladderPick(c){
+  if(!LD||LD.over) return;
+  api('web_tower',{action:'pick',sid:LD.sid,col:c}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    LD=j; if(j.balance!=null) setBal(j.balance); ladderRender();
+  });
+}
+function ladderCash(){
+  if(!LD||LD.over) return;
+  api('web_tower',{action:'cash',sid:LD.sid}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    LD=j; if(j.balance!=null) setBal(j.balance); ladderRender();
+  });
+}
+var FG=null;
+function freeGamesOpen(){
+  wgSheet('Игры без ставки',
+    '<p class="tiny" style="margin:2px 0 0">Бесплатно и без RCOIN — пока ждём.</p>'
+    +'<div class="wg-grid g2">'
+    +'<button class="wg-btn" onclick="wgSnake()">Змейка</button>'
+    +'<button class="wg-btn" onclick="wgRps()">Камень-ножницы</button>'
+    +'<button class="wg-btn" onclick="wgGuess()">Угадай число</button>'
+    +'</div><div id="fgBox"></div>');
+}
+function techGame(){ freeGamesOpen(); }
+var SNK=null;
+function wgSnake(){
+  SNK={x:4,y:4,fx:7,fy:4,body:[[4,4]],score:0,over:false,best:(SNK&&SNK.best)||0};
+  fgRenderSnake();
+}
+function fgSnakeFood(){
+  do{ SNK.fx=Math.floor(Math.random()*10); SNK.fy=Math.floor(Math.random()*10); }
+  while(SNK.body.some(function(p){ return p[0]===SNK.fx&&p[1]===SNK.fy; }));
+}
+function fgSnakeMove(dx,dy){
+  if(!SNK||SNK.over) return;
+  var nx=SNK.x+dx, ny=SNK.y+dy;
+  if(nx<0||nx>9||ny<0||ny>9||SNK.body.some(function(p){ return p[0]===nx&&p[1]===ny; })){
+    SNK.over=true; SNK.best=Math.max(SNK.best,SNK.score); return fgRenderSnake();
+  }
+  SNK.x=nx; SNK.y=ny; SNK.body.push([nx,ny]);
+  if(nx===SNK.fx && ny===SNK.fy){ SNK.score++; SNK.best=Math.max(SNK.best,SNK.score); fgSnakeFood(); }
+  else SNK.body.shift();
+  fgRenderSnake();
+}
+function fgRenderSnake(){
+  var box=document.getElementById('fgBox'); if(!box||!SNK) return;
+  var cells='';
+  for(var y=0;y<10;y++) for(var x=0;x<10;x++){
+    var head=(x===SNK.x&&y===SNK.y), body=SNK.body.some(function(p){ return p[0]===x&&p[1]===y; });
+    var food=(x===SNK.fx&&y===SNK.fy);
+    var bg=head?'#7c5cff':(food?'#ff5470':(body?'#4c8dff':'rgba(255,255,255,.06)'));
+    cells+='<div style="aspect-ratio:1;border-radius:5px;background:'+bg+'"></div>';
+  }
+  box.innerHTML='<div class="mg-log"><div>Счёт: '+SNK.score+' · рекорд: '+SNK.best
+    +(SNK.over?' · игра окончена':'')+'</div></div>'
+    +'<div style="display:grid;grid-template-columns:repeat(10,1fr);gap:3px;margin:8px 0">'+cells+'</div>'
+    +'<div class="wg-grid g3">'
+    +'<button class="wg-btn" onclick="fgSnakeMove(0,-1)">↑</button>'
+    +'<button class="wg-btn" onclick="fgSnakeMove(-1,0)">←</button>'
+    +'<button class="wg-btn" onclick="fgSnakeMove(1,0)">→</button>'
+    +'</div><div class="wg-row">'
+    +(SNK.over?'<button class="btn" onclick="wgSnake()">Заново</button>':'<button class="btn ghost" onclick="fgSnakeMove(0,1)">↓ вниз</button>')
+    +'</div>';
+}
+var RPSS=null;
+function wgRps(){
+  RPSS=RPSS||{w:0,l:0,d:0};
+  var b='<div class="mg-log"><div>Победы: '+RPSS.w+' · ничьи: '+RPSS.d+' · поражения: '+RPSS.l+'</div></div>'
+    +'<div class="wg-grid g3">'
+    +'<button class="wg-btn" onclick="fgRps(\'к\')">✊ Камень</button>'
+    +'<button class="wg-btn" onclick="fgRps(\'н\')">✌ Ножницы</button>'
+    +'<button class="wg-btn" onclick="fgRps(\'б\')">✋ Бумага</button>'
+    +'</div>';
+  var box=document.getElementById('fgBox');
+  if(box) box.innerHTML=b;
+}
+function fgRps(you){
+  var map={к:'✊',н:'✌',б:'✋'};
+  var bot=['к','н','б'][Math.floor(Math.random()*3)];
+  var res='Ничья';
+  if(you!==bot){
+    var win=(you==='к'&&bot==='н')||(you==='н'&&bot==='б')||(you==='б'&&bot==='к');
+    res=win?'Ты победил!':'Бот победил';
+    if(win) RPSS.w++; else RPSS.l++;
+  } else RPSS.d++;
+  wgRps();
+  var box=document.getElementById('fgBox');
+  if(box) box.innerHTML += '<div class="mg-log"><div>Ты: '+map[you]+' · бот: '+map[bot]+'</div><div>'+res+'</div></div>';
+}
+var GSS=null;
+function wgGuess(){
+  GSS={n:1+Math.floor(Math.random()*100), t:0, over:false};
+  fgRenderGuess('Я загадал число от 1 до 100.');
+}
+function fgRenderGuess(msg){
+  var box=document.getElementById('fgBox'); if(!box||!GSS) return;
+  box.innerHTML='<div class="mg-log"><div>'+(msg||'')+'</div>'
+    +'<div>Попыток: '+GSS.t+' / 7</div></div>'
+    +'<div class="wg-row"><input class="inp" id="gsInp" inputmode="numeric" placeholder="Число"></div>'
+    +'<div class="wg-row"><button class="btn" onclick="fgGuessTry()">Проверить</button></div>'
+    +(GSS.over?'<div class="wg-row"><button class="btn ghost" onclick="wgGuess()">Заново</button></div>':'');
+}
+function fgGuessTry(){
+  if(!GSS||GSS.over) return;
+  var el=document.getElementById('gsInp');
+  var v=el?parseInt(el.value,10):NaN;
+  if(!isFinite(v)||v<1||v>100){ fgRenderGuess('Введи число от 1 до 100.'); return; }
+  GSS.t++;
+  if(v===GSS.n){ GSS.over=true; confetti(20); return fgRenderGuess('🎉 Это '+GSS.n+'! Угадал за '+GSS.t+' поп.'); }
+  if(GSS.t>=7){ GSS.over=true; return fgRenderGuess('Попытки кончились. Было '+GSS.n+'.'); }
+  fgRenderGuess(v<GSS.n?'📈 Моё число больше':'📉 Моё число меньше');
+}
 function boot(){
   api('me').then(function(j){
     if(!j.ok){ toast(j.err||'Открой приложение через бота'); return; }
     ME = j; setBal(j.balance); renderGames(); cardLoad();
     if(j.theme) SERVER_THEME = j.theme;
+    techOverlay(j);
     setTicker(j.ticker);
     applyTheme();
     var nm = j.name || 'Игрок';
@@ -9358,6 +9603,10 @@ var WEB_GAMES = [
   {id:'dice', name:'Кубик', icon:'dice', desc:'Бросок с выплатой ×6', grad:'linear-gradient(140deg,#122030,#2a8fff)'},
   {id:'mines', name:'Мины', icon:'mine', desc:'Открывай клетки, забирай ставку', grad:'linear-gradient(140deg,#1d1020,#ff3d8b)'},
   {id:'tower', name:'Башня', icon:'tower', desc:'9 этажей, мины и множитель', grad:'linear-gradient(140deg,#101a2e,#7c5cff)'},
+  {id:'ladder', name:'Лестница', icon:'bolt', desc:'3 кнопки, 10 уровней вверх', grad:'linear-gradient(140deg,#12261c,#37d67a)'},
+  {id:'snake', name:'Змейка', icon:'bolt', desc:'Бесплатно · собери больше еды', grad:'linear-gradient(140deg,#0f2a22,#22d3a6)'},
+  {id:'rps', name:'Камень-ножницы', icon:'cards', desc:'Бесплатно · против бота', grad:'linear-gradient(140deg,#241a33,#8b5cf6)'},
+  {id:'guess', name:'Угадай число', icon:'question', desc:'Бесплатно · 7 попыток', grad:'linear-gradient(140deg,#231a12,#f59e0b)'},
   {id:'wheel', name:'Рулетка', icon:'crash', desc:'×2, ×4 и ×8 из пула', grad:'linear-gradient(140deg,#0d1418,#22d3a6)'},
   {id:'mafia', name:'Мафия', icon:'mafia', desc:'Роли в личку, ночь и город', grad:'linear-gradient(140deg,#141018,#c026d3)'},
 ];
@@ -9442,6 +9691,10 @@ function wgRes(html, win){
 }
 function openGame(id){
   if(id==='tower'){ go('tower'); towerRender(); return; }
+  if(id==='ladder'){ ladderOpen(); return; }
+  if(id==='snake'){ freeGamesOpen(); wgSnake(); return; }
+  if(id==='rps'){ freeGamesOpen(); wgRps(); return; }
+  if(id==='guess'){ freeGamesOpen(); wgGuess(); return; }
   if(id==='mafia'){ mfOpen(); return; }
   haptic();
   WG.busy=false; WG.id=id;
@@ -10301,7 +10554,8 @@ def api_web_tower(u, body):
             return w_err(f"Ставка от 1 000 до {fmt(MAX_BET)}")
         if not spend(uid, bet):
             return w_err("Недостаточно RCOIN")
-        sid = climb_start(uid, bet, "tower", bombs)
+        kind = "ladder" if str(body.get("kind") or "") == "ladder" else "tower"
+        sid = climb_start(uid, bet, kind, bombs)
         s = sess_get(sid)
         return _tower_view(sid, bet, s["state"], s["status"], get_user(uid)["balance_coin"])
     try:
@@ -10404,6 +10658,16 @@ async def start_web():
     app.router.add_post("/db/upload", db_upload)
     app.router.add_get("/health", health)
     app.router.add_get("/healthz", health)
+    async def _cpng(request: web.Request):
+        try:
+            uid = int(request.match_info["uid"])
+        except (ValueError, KeyError):
+            raise web.HTTPNotFound()
+        if not card_get(uid).get("owned"):
+            raise web.HTTPNotFound()
+        return web.Response(body=keeper_card_png(uid), content_type="image/png",
+                            headers={"Cache-Control": "no-store"})
+    app.router.add_get("/cpng/{uid}.png", _cpng)
     app.router.add_get("/nft/{nid}", nft_asset)
     app.router.add_get("/card/{uid}.png", keeper_card_asset)
     app.router.add_get("/avatar/{uid}.png", avatar_asset)
@@ -11565,6 +11829,34 @@ def card_kb(uid: int) -> InlineKeyboardMarkup:
               [btn("Вывести на баланс", "card:wd", "balance")],
               [btn("Скины", "card:skins", "nft"), btn("Обновить", "card:home", "rubin")],
               [btn("Назад", "menu:main", "door")])
+
+
+@dp.message(Command("tech","техперерыв"))
+async def cmd_tech(message: Message, command: CommandObject = None):
+    """Только владелец: /tech 30 причина — закрыть бота, /tech off — открыть."""
+    if message.from_user.id != OWNER_ID:
+        return
+    raw = ((command.args if command else "") or "").strip()
+    if not raw:
+        st = tech_get()
+        if st["left"] > 0:
+            return await message.reply(
+                f"🛠 Техперерыв: осталось <b>{dur(st['left'])}</b>\nПричина: {st['reason'] or '—'}\n\n"
+                "Снять: <code>/tech off</code>")
+        return await message.reply("Формат: <code>/tech 30 причина</code> или <code>/tech 2ч обновляемся</code>\n"
+                                   "Снять: <code>/tech off</code>")
+    if raw.lower() in ("off", "stop", "выкл", "снять", "0"):
+        tech_off()
+        return await message.reply("✅ Техперерыв снят — бот снова открыт.")
+    parts = raw.split(maxsplit=1)
+    mins = _parse_minutes(parts[0])
+    if mins <= 0:
+        return await message.reply("Укажи время: <code>/tech 30 причина</code>")
+    reason = parts[1].strip() if len(parts) > 1 else "Технические работы"
+    st = tech_set(mins, reason)
+    await message.reply(f"🛠 <b>Техперерыв включён</b>\n⏳ До: "
+                        f"{datetime.fromtimestamp(st['until'], MSK).strftime('%d.%m %H:%M')}\n"
+                        f"📝 {st['reason']}")
 
 
 @dp.message(Command("keeper"))
@@ -14117,12 +14409,36 @@ def _redu_font(bold: bool, size: int):
     return f
 
 
-def _redu_cutout() -> Image.Image:
+_REDU_CUT_TRIED = False
+
+
+def _redu_fallback_char() -> Image.Image:
+    """Прозрачный персонаж-заглушка, если assets/redu.png нет на сервере."""
+    im = Image.new("RGBA", (420, 520), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((110, 240, 310, 470), 90, fill=(124, 92, 255, 255))
+    d.rounded_rectangle((140, 290, 280, 430), 70, fill=(236, 232, 255, 255))
+    d.ellipse((95, 70, 325, 300), fill=(255, 255, 255, 255))
+    d.ellipse((130, 120, 290, 250), fill=(28, 22, 52, 255))
+    d.ellipse((160, 155, 210, 205), fill=(140, 255, 240, 255))
+    d.ellipse((215, 155, 265, 205), fill=(140, 255, 240, 255))
+    d.rounded_rectangle((150, 320, 270, 400), 30, fill=(124, 92, 255, 255))
+    return im
+
+
+def _redu_cutout() -> Optional[Image.Image]:
     """Персонаж Redo без фона, надписи и бирки. Кэшируется."""
-    global _REDU_CUT
+    global _REDU_CUT, _REDU_CUT_TRIED
     if _REDU_CUT is not None:
         return _REDU_CUT
-    src = Image.open(REDU_PATH).convert("RGBA")
+    if _REDU_CUT_TRIED:
+        return None
+    _REDU_CUT_TRIED = True
+    try:
+        src = Image.open(REDU_PATH).convert("RGBA")
+    except Exception:
+        log.debug("redu.png недоступен — использую заглушку")
+        return None
     sw, sh = src.size
     crop = src.crop((int(sw * 0.300), int(sh * 0.042), int(sw * 0.725), int(sh * 0.950)))
     w, h = crop.size
@@ -14178,6 +14494,9 @@ def _redu_logo() -> Image.Image:
     """Надпись «РУБИН БОТ» из исходной картинки, без белого фона."""
     global _REDU_LOGO
     if _REDU_LOGO is not None:
+        return _REDU_LOGO
+    if not REDU_PATH.is_file():
+        _REDU_LOGO = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
         return _REDU_LOGO
     src = Image.open(REDU_PATH).convert("RGBA")
     sw, sh = src.size
@@ -14485,7 +14804,7 @@ def _redu_sig(n: dict, cutout: bool, prefix: str) -> str:
 
 
 def _redu_white_char() -> Image.Image:
-    char = _redu_cutout().copy()
+    char = (_redu_cutout() or _redu_fallback_char()).copy()
     char = _redu_fit_height(char, 500)
     white = Image.new("RGBA", char.size, (255, 255, 255, 255))
     white.putalpha(char.getchannel("A"))
@@ -14532,8 +14851,6 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
         if raw and (str(n.get("name") or "").startswith("Redo")
                     or str(n.get("model") or "Стандартный") in ("", "Стандартный")):
             return raw
-    if not _redu_ready():
-        return b""
     model = str(n.get("model") or "Стандартный")
     bg = bg_label(n.get("background") or "Чёрный бархат")
     art_no = int(n.get("art_no") or n.get("id") or 0)
@@ -14563,7 +14880,7 @@ def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
         return data
 
     sticker = _redu_model_sticker(model)
-    char = (sticker.copy() if sticker is not None else _redu_cutout().copy())
+    char = (sticker.copy() if sticker is not None else (_redu_cutout() or _redu_fallback_char()).copy())
     if cutout:
         if sticker is not None:
             char = _redu_fit_height(char, 360)
@@ -15091,15 +15408,29 @@ def nft_public_url(url: str) -> str:
 
 
 def balance_kb(uid: int) -> InlineKeyboardMarkup:
-    """Кнопки баланса: пополнение, бонусы и своя карта."""
-    rows = [[btn("Пополнить баланс", "bal:topup", "donate", style="success")]]
+    """Кнопки баланса: только бонусы и заработок; пополнение и карта — в /card."""
+    rows = []
     if bonus_state(get_user(uid))[0]:
         rows.append([btn("Бонус", "bal:bonus", "donate", style="success")])
     if daily5_available(uid):
         rows.append([btn("Ежедневный", "bal:daily", "star", style="success")])
     rows.append([btn("Заработать", "bal:earn", "balance", style="primary")])
-    rows.append([btn("Карта", "card:home", "nft", style="primary")])
     return kb(*rows)
+
+
+def balance_public_url(uid: int) -> str:
+    """Ссылка на картинку для превью в балансе: NFT, иначе карта Keeper."""
+    if not WEBAPP_URL:
+        return ""
+    try:
+        nid = int(get_user(uid).get("balance_nft_id") or 0)
+        if nid and q("SELECT id FROM nft_items WHERE id=? AND owner_id=?", (nid, uid), one=True):
+            return f"{WEBAPP_URL}/nft/{nid}"
+        if card_get(uid).get("owned"):
+            return f"{WEBAPP_URL}/cpng/{uid}.png"
+    except Exception:
+        log.debug("balance public url", exc_info=True)
+    return ""
 
 
 def balance_png(uid: int) -> bytes:
@@ -15120,15 +15451,21 @@ def balance_png(uid: int) -> bytes:
 
 
 async def send_balance(message: Message, uid: int):
-    """Баланс ответом на сообщение «б»: фото карты/NFT + сумма. Карта обновляется всегда."""
+    """Баланс: картинка NFT/карты цитатой сверху (link preview) и сумма под ней."""
     text = balance_text(uid)
     markup = balance_kb(uid)
-    photo = balance_png(uid)
-    if photo:
-        await message.reply_photo(BufferedInputFile(photo, filename=f"balance_{uid}.png"),
-                                  caption=text, reply_markup=markup)
-        return
-    await message.reply(text, reply_markup=markup)
+    url = balance_public_url(uid)
+    preview = LinkPreviewOptions(url=url, prefer_large_media=True, show_above_text=True) if url else None
+    try:
+        await message.reply(text, reply_markup=markup, link_preview_options=preview)
+    except Exception:
+        log.debug("balance preview failed", exc_info=True)
+        photo = balance_png(uid)
+        if photo:
+            await message.reply_photo(BufferedInputFile(photo, filename=f"balance_{uid}.png"),
+                                      caption=text, reply_markup=markup)
+        else:
+            await message.reply(text, reply_markup=markup)
 
 
 # Пополнение: 1 ⭐ = DONATE_RATE RCOIN, деньги сразу на баланс и на карту (один счёт).
