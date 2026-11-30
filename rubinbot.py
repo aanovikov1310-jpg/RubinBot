@@ -900,12 +900,13 @@ def tech_off():
 
 
 def _parse_minutes(raw: str) -> int:
-    m = re.match(r"^\s*(\d+)\s*(м|мин|m|ч|h|час[а-я]*)?", str(raw or "").lower())
-    if not m:
-        return 0
-    n = int(m.group(1))
-    unit = (m.group(2) or "").strip()
-    return n * 60 if unit in ("ч", "h") or unit.startswith("час") else n
+    """«30», «30м», «1 час», «2 часа», «45 минут» → минуты."""
+    t = str(raw or "").strip().lower().replace("ё", "е")
+    m = re.search(r"(\d+)\s*(час|ч\b|h\b)", t)
+    if m:
+        return int(m.group(1)) * 60
+    m = re.search(r"(\d+)", t)
+    return int(m.group(1)) if m else 0
 
 
 def is_admin(uid: int) -> bool:
@@ -1911,6 +1912,11 @@ async def g_tower(m: Message):
     await climb_cmd(m, "tower")
 
 
+@dp.message(P("лестница", "лесенка", "ladder"))
+async def g_ladder(m: Message):
+    await climb_cmd(m, "ladder")
+
+
 @dp.message(P("лесница", "лестница"))
 async def g_ladder(m: Message):
     await climb_cmd(m, "ladder")
@@ -2487,7 +2493,7 @@ def main_kb(uid: int, private: bool) -> InlineKeyboardMarkup:
         [btn("Игры", "menu:games", "games"), btn("Профиль", "menu:profile", "profile")],
         [btn("Ивенты", "menu:events", "star"), btn("Склад", "menu:stash", "diamond")],
         [btn("Маркет", "menu:market", "market"), btn("Банк", "menu:bank", "bank")],
-        [btn("Rubin Keeper", "card:home", "nft")],
+        [btn("Rubin Keeper", "card:home", "nft"), btn("Рейк", "rake:view", "donate")],
         [btn("Пополнить баланс", "bal:topup", "donate", style="success")],
         ([btn("Ежедневный 5×5", "menu:db5", "question"), btn("Заработать", "menu:earn", "balance")]
          if daily5_available(uid) else [btn("Заработать", "menu:earn", "balance")]),
@@ -6115,6 +6121,9 @@ ADMIN_ACTIONS = {
     "history": ("📜 История игр игрока", True, []),
     "nft_create": ("🎨 Создать NFT игроку", True, ["Название NFT", "Редкость: none / rare / epic", "Оценка в RCOIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Модель 01–96 или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото: пришли фото или «-» — рисовать кодом"]),
     "nft_self": ("🎨 Создать NFT себе", False, ["Название NFT", "Редкость: none / rare / epic", "Оценка в RCOIN (или 0 — по редкости)", "Описание (или «-»)", "Номер NFT (ID) или 0 — авто", "Модель: Модель 01–96 или random", "Фон: Обычный/Морозный/Праздничный/Звёздный/Северное сияние/Галактика или random", "Фото: пришли фото или «-» — рисовать кодом"]),
+    "card_grant": ("🃏 Выдать карту Rubin Keeper", True, []),
+    "card_topup": ("💰 Пополнить карту игроку", True, ["Сумма RCOIN (1к, 1кк…)"]),
+    "card_withdraw": ("💸 Снять с карты игроку", True, ["Сумма RCOIN (1к, 1кк…)"]),
     "gift_give": ("💌 Выдать подарок-бокс игроку", True, ["Редкость: none / rare / epic / random"]),
     "gift_gen": ("🎁 Сгенерировать подарок (код)", False, ["Редкость: none / rare / epic / random"]),
     "mailing": ("📨 Рассылка", False, ["Текст рассылки (HTML разрешён)"]),
@@ -6136,6 +6145,8 @@ def admin_kb(uid: int = 0) -> InlineKeyboardMarkup:
             [a("mailing"), btn("💾 Выгрузка БД", "adm:export")],
             [a("info"), a("history")],
             [a("gift_gen"), a("gift_give")],
+            [a("card_grant"), a("card_topup")],
+            [a("card_withdraw")],
             [btn("📦 Список подарков", "adm:gift_list")],
             [btn("🤖 Нейросеть", "adm:ai")],
             [btn("📢 Бегущая строка", "adm:ticker"), btn("🏛 Архив NFT", "arx:view")]]
@@ -6206,6 +6217,21 @@ async def cmd_new_collection(message: Message, command: CommandObject):
 def admin_exec(action: str, tid: Optional[int], a: List[str], by: int) -> str:
     u = get_user(tid) if tid else None
     nm = uname(u, False) if u else ""
+    if action in ("card_grant", "card_topup", "card_withdraw"):
+        if not tid or not u:
+            return "❌ Игрок не найден."
+        if action == "card_grant":
+            card_grant(tid)
+            return f"🃏 Карта Rubin Keeper выдана {nm} ({tid})"
+        amt = parse_amount(a[0]) if a else 0
+        if amt <= 0:
+            return "❌ Неверная сумма."
+        if action == "card_topup":
+            card_keeper_add(tid, amt)
+            return f"💰 Карта {nm} пополнена на {fmt(amt)} RCOIN · теперь {fmt(card_keeper(tid))}"
+        if not card_keeper_take(tid, amt):
+            return f"❌ На карте только {fmt(card_keeper(tid))} RCOIN."
+        return f"💸 С карты {nm} снято {fmt(amt)} · осталось {fmt(card_keeper(tid))}"
     if action.startswith(("give_", "take_")):
         kind = action.split("_")[1]
         col = {"coin": "balance_coin", "rbp": "balance_point", "stars": "stars_balance"}[kind]
@@ -7406,6 +7432,30 @@ svg.i.fill{fill:currentColor;stroke:none}
   box-shadow:0 16px 34px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.35)}
 .go:disabled{opacity:.4;box-shadow:none;cursor:default}
 .go:active:not(:disabled){transform:scale(.99)}
+/* ---------- майнинг 2.0 ---------- */
+.rig{position:relative;margin:14px auto 6px;width:min(62vw,230px);padding:14px 12px;border-radius:22px;
+  background:linear-gradient(160deg,rgba(124,92,255,.28),rgba(34,211,166,.16));
+  border:1px solid rgba(255,255,255,.16);box-shadow:0 18px 40px rgba(60,120,255,.28),inset 0 1px 0 rgba(255,255,255,.18)}
+.rig-glow{position:absolute;inset:-25%;border-radius:50%;background:radial-gradient(circle,rgba(124,92,255,.45),transparent 62%);
+  filter:blur(14px);animation:rigPulse 3.6s ease-in-out infinite;pointer-events:none}
+.rig-body{position:relative;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.rig-core{width:58px;height:58px;border-radius:16px;display:grid;place-items:center;color:#fff;
+  background:linear-gradient(150deg,#7c5cff,#22d3a6);box-shadow:0 10px 24px rgba(124,92,255,.45)}
+.rig-fan{position:relative;width:34px;height:64px;border-radius:12px;background:rgba(0,0,0,.28);
+  border:1px solid rgba(255,255,255,.12);display:flex;flex-direction:column;justify-content:space-around;padding:4px}
+.rig-fan span{display:block;height:2px;border-radius:2px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.75),transparent);
+  animation:rigSpin 1.1s linear infinite}
+.rig-fan span:nth-child(2){animation-delay:.18s}
+.rig-fan span:nth-child(3){animation-delay:.36s}
+.rig-bars{display:flex;gap:4px;justify-content:center;margin-top:10px}
+.rig-bars i{width:8px;border-radius:3px;background:linear-gradient(180deg,#7c5cff,#22d3a6);animation:rigBar 1.4s ease-in-out infinite}
+.rig-bars i:nth-child(1){animation-delay:0s}.rig-bars i:nth-child(2){animation-delay:.1s}
+.rig-bars i:nth-child(3){animation-delay:.2s}.rig-bars i:nth-child(4){animation-delay:.3s}
+.rig-bars i:nth-child(5){animation-delay:.4s}.rig-bars i:nth-child(6){animation-delay:.5s}
+.rig-bars i:nth-child(7){animation-delay:.6s}.rig-bars i:nth-child(8){animation-delay:.7s}
+@keyframes rigPulse{0%,100%{opacity:.55}50%{opacity:1}}
+@keyframes rigSpin{0%{transform:translateX(-30%)}100%{transform:translateX(30%)}}
+@keyframes rigBar{0%,100%{height:6px;opacity:.5}50%{height:26px;opacity:1}}
 /* ---------- майнинг ---------- */
 .fan{position:relative;width:min(56vw,212px);aspect-ratio:1;margin:14px auto 6px;border-radius:50%;display:grid;place-items:center;
   animation:rot 7s linear infinite;
@@ -8014,7 +8064,15 @@ body{overflow-x:hidden;overflow-y:auto;padding-bottom:calc(var(--nav) + 42px)}
       <span class="chip a">RUBIN MINING</span>
       <div class="amt" style="position:static;justify-content:center;margin:8px 0 2px"><b id="minePending" style="font-size:clamp(26px,8vw,34px);font-weight:900;letter-spacing:-1.2px">0</b><span style="font-size:11px;color:#a6aecb;font-weight:800">RCOIN</span></div>
       <div class="sub" id="mineRate">0 RCOIN/сутки</div>
-      <div class="fan"><svg class="i xl"><use href="#i-mine"/></svg></div>
+      <div class="rig">
+        <div class="rig-glow"></div>
+        <div class="rig-body">
+          <div class="rig-fan"><span></span><span></span><span></span></div>
+          <div class="rig-core"><svg class="i lg"><use href="#i-mine"/></svg></div>
+          <div class="rig-fan"><span></span><span></span><span></span></div>
+        </div>
+        <div class="rig-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      </div>
       <div class="sub" id="mineEta">—</div>
       <div class="rowz" style="margin-top:13px">
         <button class="btn green" onclick="mineCollect()"><svg class="i sm"><use href="#i-drop"/></svg>Снять</button>
@@ -9635,7 +9693,7 @@ function towerRender(){
   var g=$('towerGrid'); if(!g) return;
   if(!TW){ g.innerHTML='<div class="empty">Нажми «Начать», чтобы подняться.</div>'; return; }
   var rows=[];
-  for(var lvl=0; lvl<TW.levels; lvl++){
+  for(var lvl=TW.levels-1; lvl>=0; lvl--){
     var row='<div class="tower-row" style="grid-template-columns:repeat('+TW.cols+',1fr)">';
     for(var c=0;c<TW.cols;c++){
       var cls='tower-cell', txt='•';
@@ -9661,10 +9719,11 @@ function towerStart(){
   });
 }
 function towerPick(col){
-  if(!TW || TW.over) return;
+  if(!TW || TW.over || TW.busy) return;
+  TW.busy=true;
   api('web_tower',{action:'pick',sid:TW.sid,col:col}).then(function(j){
     if(!j.ok){ toast(j.err||'Не вышло'); return; }
-    TW=j; if(j.balance!=null) setBal(j.balance); towerRender();
+    TW=j; TW.busy=false; if(j.balance!=null) setBal(j.balance); towerRender();
     if(j.over){ haptic(); if(j.status==='won'){ confetti(80); toast('Забрано '+fmt(j.payout)+' RCOIN'); } else toast('Мина!'); }
   });
 }
@@ -10670,8 +10729,21 @@ def api_web_mines(u, body):
     return {"ok": True, "state": _mines_view(st)}
 
 
+@web.middleware
+async def _compress(request: web.Request, handler):
+    resp = await handler(request)
+    try:
+        if isinstance(resp, web.Response) and resp.content_type in (
+                "text/html", "text/css", "text/javascript", "application/javascript",
+                "application/json", "image/svg+xml", "text/plain"):
+            resp.enable_compression()
+    except Exception:
+        pass
+    return resp
+
+
 async def start_web():
-    app = web.Application(client_max_size=20 * 1024 * 1024)
+    app = web.Application(client_max_size=20 * 1024 * 1024, middlewares=[_compress])
     app.router.add_get("/", page)
     app.router.add_get("/webapp", page)
     app.router.add_get("/db/download", db_download)
@@ -10686,7 +10758,7 @@ async def start_web():
         if not card_get(uid).get("owned"):
             raise web.HTTPNotFound()
         return web.Response(body=keeper_card_png(uid), content_type="image/png",
-                            headers={"Cache-Control": "no-store"})
+                            headers={"Cache-Control": "public, max-age=30"})
     app.router.add_get("/cpng/{uid}.png", _cpng)
     app.router.add_get("/nft/{nid}", nft_asset)
     app.router.add_get("/card/{uid}.png", keeper_card_asset)
@@ -11863,6 +11935,29 @@ def rake_state(uid: int) -> dict:
             "WHERE user_id=? AND created_at>? AND bet_amount>win_amount", (uid, last), one=True)
     lost = int(row["s"] or 0)
     return {"lost": lost, "pay": int(lost * RAKE_PERCENT), "last": last}
+
+
+@dp.callback_query(F.data == "rake:view")
+async def cb_rake(cb: CallbackQuery):
+    uid = cb.from_user.id
+    st = rake_state(uid)
+    await cb.message.answer(box("💸 РЕЙКБЕК 5%",
+        f"Проиграно с прошлого раза: <b>{fmt(st['lost'])}</b> RCOIN",
+        f"К возврату: <b>{fmt(st['pay'])}</b> RCOIN",
+        f"Минимум к выплате: {fmt(RAKE_MIN)} RCOIN",
+        "Забрать: команда <code>рейк</code>"), reply_markup=kb([btn("Забрать", "rake:get", "win", style="success")]))
+    await ans(cb)
+
+
+@dp.callback_query(F.data == "rake:get")
+async def cb_rake_get(cb: CallbackQuery):
+    uid = cb.from_user.id
+    st = rake_state(uid)
+    if st["pay"] < RAKE_MIN:
+        return await ans(cb, f"Мало проиграно: {fmt(st['pay'])}", True)
+    add_coin(uid, st["pay"])
+    kv_set(f"rake:last:{uid}", str(now()))
+    await ans(cb, f"+{fmt(st['pay'])} RCOIN", True)
 
 
 @dp.message(Command("рейк","rake","рейкбек"))
@@ -16814,7 +16909,21 @@ async def nft_asset(request: web.Request):
     if not row:
         raise web.HTTPNotFound()
     cut = str(request.query.get("cut") or "").lower() in ("1", "true", "yes")
-    raw = redu_art(row, cutout=cut)
+    raw = b""
+    if not cut:
+        stored = kv_get(f"nftpng:{nid}") or ""
+        if stored:
+            try:
+                raw = base64.b64decode(stored)
+            except Exception:
+                raw = b""
+    if not raw:
+        raw = redu_art(row, cutout=cut)
+        if raw and not cut:
+            try:
+                kv_set(f"nftpng:{nid}", base64.b64encode(raw).decode("ascii"))
+            except Exception:
+                pass
     if not raw:
         raise web.HTTPNotFound()
     return web.Response(body=raw, content_type="image/png",
