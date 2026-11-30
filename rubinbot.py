@@ -8472,8 +8472,8 @@ function marketLoad(){
   api('market_web', {}).then(function(j){
     if(!j.ok){ box.innerHTML='<p class="sub">Маркет недоступен</p>'; return; }
     MK=j;
-    box.innerHTML='<div class="mkCover"><img src="/redu" alt="Redo"></div>'
-      +'<div class="mkCard"><div class="mkLogo"><img src="/buy" alt="Покупка"></div>'
+    box.innerHTML='<div class="mkCover"><img src="/redu" alt="Redo" loading="lazy" decoding="async"></div>'
+      +'<div class="mkCard"><div class="mkLogo"><img src="/buy" alt="Покупка" loading="lazy" decoding="async"></div>'
       +'<div class="mkInfo"><b>Redo</b><div class="sub">Личный номер · готовая карточка</div>'
       +'<div class="mkPrice">'+fmt(j.price)+' RCOIN</div></div></div>'
       +'<div class="rowz"><button class="btn" onclick="marketBuy(\'balance\')">С баланса</button>'
@@ -8627,7 +8627,7 @@ function cardAdd(){
     var h='<div class="h"><h2>Добавить NFT</h2><button class="mini" onclick="closeModal()">Закрыть</button></div>'
       +'<div class="pickgrid">';
     items.forEach(function(it){
-      h+='<div class="pick" onclick="cardPlace('+it.id+')"><img src="/nft/'+it.id+'?cut=1" alt=""><b>'+safe(it.name)+'</b></div>';
+      h+='<div class="pick" onclick="cardPlace('+it.id+')"><img src="/nft/'+it.id+'?cut=1" alt="" loading="lazy" decoding="async"><b>'+safe(it.name)+'</b></div>';
     });
     showSheet(h+'</div>');
   });
@@ -12317,6 +12317,7 @@ async def main():
     wipe_non_redo_v1()
     redo_archive_v1()
     migrate_nft_art()
+    purge_old_art()
     ensure_owner_nft()
     redo_models_v1()
     ar_restore()
@@ -15039,6 +15040,12 @@ def _redu_base_png(n: dict, cutout: bool = False) -> bytes:
 
 
 def redu_art(n: dict, cutout: bool = False, prefix: str = "nft") -> bytes:
+    """Все карточки — твоя PNG (gift_base); cutout — прозрачный персонаж для карты."""
+    if not cutout:
+        raw = gift_base_png()
+        if raw:
+            return raw
+
     """Генерирует карточку Redo: фон, узор, модель и бирку с номером.
 
     cutout=True — только персонаж с аксессуаром на прозрачном фоне.
@@ -15506,6 +15513,27 @@ def make_nft_image(nid: int) -> Optional[bytes]:
     except Exception:
         log.exception("make_nft_image %s", nid)
         return None
+
+
+def purge_old_art() -> int:
+    """Удаляет старые сгенерированные картинки NFT, чтобы везде была только PNG."""
+    removed = 0
+    try:
+        for pat in ("redu_*.png", "nft_*.png"):
+            for f in NFT_DIR.glob(pat):
+                try:
+                    f.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    except Exception:
+        log.debug("purge files", exc_info=True)
+    try:
+        x("DELETE FROM kv WHERE key LIKE 'nftpng:%'")
+        x("DELETE FROM kv WHERE key LIKE 'nftsvg:%'")
+    except Exception:
+        log.debug("purge kv", exc_info=True)
+    return removed
 
 
 def migrate_nft_art() -> int:
