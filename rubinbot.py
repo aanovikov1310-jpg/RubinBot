@@ -9971,8 +9971,19 @@ async def page(request: web.Request):
                         headers={"Cache-Control": "no-store, max-age=0"})
 
 
+BUILD_ID = "2026-11-30-png-final"
+
+
 async def health(request: web.Request):
-    return web.Response(text="RCOIN OK")
+    try:
+        users = q("SELECT COUNT(*) n FROM users", one=True)["n"]
+        nfts = q("SELECT COUNT(*) n FROM nft_items", one=True)["n"]
+    except Exception as e:
+        return web.json_response({"ok": False, "build": BUILD_ID, "err": type(e).__name__ + ": " + str(e)[:160]})
+    return web.json_response({"ok": True, "build": BUILD_ID, "webapp": bool(WEBAPP_URL),
+                               "db": "pg" if DATABASE_URL else "sqlite",
+                               "users": int(users or 0), "nfts": int(nfts or 0),
+                               "png": len(gift_base_png())})
 
 
 async def _prices(request: web.Request):
@@ -10774,9 +10785,16 @@ async def start_web():
             uid = int(request.match_info["uid"])
         except (ValueError, KeyError):
             raise web.HTTPNotFound()
-        if not card_get(uid).get("owned"):
+        try:
+            if not card_get(uid).get("owned"):
+                raise web.HTTPNotFound()
+            body = keeper_card_png(uid)
+        except web.HTTPNotFound:
+            raise
+        except Exception:
+            log.exception("cpng %s", uid)
             raise web.HTTPNotFound()
-        return web.Response(body=keeper_card_png(uid), content_type="image/png",
+        return web.Response(body=body, content_type="image/png",
                             headers={"Cache-Control": "public, max-age=30"})
     app.router.add_get("/cpng/{uid}.png", _cpng)
     app.router.add_get("/nft/{nid}", nft_asset)
