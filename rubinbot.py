@@ -118,7 +118,21 @@ BONUS_AMOUNT = 2500
 MINT_COST = 10_000
 IMAGE_PATH = "image.png"
 # For Render persistent disk, set NFT_DIR=/var/data/nft_images.
-NFT_DIR = Path(os.getenv("NFT_DIR", "/var/data/nft_images" if os.getenv("RENDER") else "nft_images"))
+def _pick_nft_dir() -> Path:
+    wanted = Path(os.getenv("NFT_DIR") or ("/var/data/nft_images" if os.getenv("RENDER") else "nft_images"))
+    for cand in (wanted, Path("data") / "nft_images", Path("nft_images")):
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write_test"
+            probe.write_bytes(b"1")
+            probe.unlink(missing_ok=True)
+            return cand
+        except Exception:
+            continue
+    return wanted
+
+
+NFT_DIR = _pick_nft_dir()
 BALANCE_BANNER = Path(os.getenv("BALANCE_BANNER", "balance_banner.png"))
 NFT_ART_VERSION = 8
 UI_TICKER_KEY = "ui:ticker"
@@ -7145,7 +7159,7 @@ def a_me(u, body):
     pid = int(u.get("profile_nft_id") or 0)
     tech = tech_get()
     if uid == OWNER_ID:
-        tech = {"left": 0, "reason": ""}
+        tech = {**tech, "left": 0, "reason": ""}
     return {"ok": True, "tech_left": tech["left"], "tech_reason": tech["reason"],
             "tech_until": tech["until"], "name": re.sub(r"<[^>]+>", "", uname(u, False)), "id": uid,
             "balance": u["balance_coin"], "rbp": u["balance_point"], "games": stats["n"] or 0,
