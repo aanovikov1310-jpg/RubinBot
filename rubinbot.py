@@ -6786,9 +6786,19 @@ def check_init(init: str) -> Optional[dict]:
 def api(fn):
     async def handler(request: web.Request):
         try:
-            body = await request.json()
+            return await _api_inner(fn, request)
         except Exception:
-            body = {}
+            log.exception("api handler %s", getattr(fn, "__name__", "?"))
+            return web.json_response({"ok": False, "err": "Ошибка сервера, попробуй ещё раз"})
+    return handler
+
+
+async def _api_inner(fn, request: web.Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
         tu = check_init(str(body.get("init", "")))
         if not tu:
             return web.json_response({"ok": False, "err": "Открой приложение через бота в Telegram"})
@@ -6801,9 +6811,11 @@ def api(fn):
         except Exception:
             log.exception("api %s", fn.__name__)
             res = {"ok": False, "err": "Ошибка сервера"}
-        res.setdefault("balance", get_user(u["user_id"])["balance_coin"])
-        return web.json_response(res)
-    return handler
+    except Exception:
+        log.exception("api prep %s", getattr(fn, "__name__", "?"))
+        return web.json_response({"ok": False, "err": "Ошибка сервера, попробуй ещё раз"})
+    res.setdefault("balance", get_user(u["user_id"])["balance_coin"])
+    return web.json_response(res, dumps=lambda o, **kw: json.dumps(o, default=str, ensure_ascii=False))
 
 
 def w_bet(u, body, lo: int = 10) -> int:
@@ -10438,6 +10450,9 @@ def _hex_rgb(value: str, default=(59, 130, 246)):
         return default
 
 
+_KEEPER_MEM: Dict[str, bytes] = {}
+
+
 def keeper_card_png(uid: int) -> bytes:
     """PNG карты Rubin Keeper для цитирования в балансе."""
     d = card_get(uid)
@@ -10450,7 +10465,11 @@ def keeper_card_png(uid: int) -> bytes:
                        f"{d.get('nfts')}|{d.get('skin')}|keeper:v4").encode()).hexdigest()[:10]
     path = NFT_DIR / f"keeper_{uid}_{sig}.png"
     if path.is_file():
-        return path.read_bytes()
+        raw = path.read_bytes()
+        _KEEPER_MEM[sig] = raw
+        return raw
+    if sig in _KEEPER_MEM:
+        return _KEEPER_MEM[sig]
     im = _redu_grad(W, H, base, dark)
     im = _redu_glow(im, int(W * 0.18), int(H * 0.05), 420, light, 120)
     im = _redu_glow(im, int(W * 0.88), int(H * 0.85), 360, dark, 100)
@@ -10792,6 +10811,11 @@ async def start_web():
                    "admin_ui": api_admin_ui})
     for name, fn in routes.items():
         app.router.add_post("/api/" + name, api(fn))
+
+    async def _api_404(request: web.Request):
+        return web.json_response({"ok": False, "err": "Неизвестное действие: " + request.path})
+
+    app.router.add_post("/api/{tail:.*}", _api_404)
     app.router.add_get("/api/prices", _prices)
     asyncio.create_task(_keepalive())
     runner = web.AppRunner(app)
@@ -11979,32 +12003,44 @@ async def cmd_rake(message: Message):
                             f"Баланс: {fmt(get_user(uid)['balance_coin'])} RCOIN"))
 
 
+def tech_apply(raw: str) -> str:
+    """Общая логика /tech: пусто — статус, off — снять, иначе время + причина."""
+    raw = (raw or "").strip()
+    if not raw:
+        st = tech_get()
+        if st["left"] > 0:
+            return (f"🛠 Техперерыв: осталось <b>{dur(st['left'])}</b>\n"
+                    f"Причина: {st['reason'] or '—'}\n\nСнять: <code>тех off</code>")
+        return "Формат: <code>тех 1 час причина</code> (или <code>/tech 30 причина</code>)\nСнять: <code>тех off</code>"
+    if raw.lower() in ("off", "stop", "выкл", "снять", "0"):
+        tech_off()
+        return "✅ Техперерыв снят — бот снова открыт."
+    m = re.match(r"^(\d+)\s*(час[а-я]*|ч|h|мин[а-я]*|м|m)?\b(.*)$", raw, re.I)
+    if not m:
+        return "Не понял время. Пример: <code>тех 1 час обновляемся</code>"
+    mins = _parse_minutes(m.group(0))
+    if mins <= 0:
+        return "Укажи время: <code>тех 1 час причина</code>"
+    reason = (m.group(3) or "").strip() or "Технические работы"
+    st = tech_set(mins, reason)
+    return (f"🛠 <b>Техперерыв включён</b>\n⏳ До: "
+            f"{datetime.fromtimestamp(st['until'], MSK).strftime('%d.%m %H:%M')}\n📝 {st['reason']}")
+
+
+@dp.message(P("тех", "tech"))
+async def cmd_tech_text(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    await message.reply(tech_apply(parts[1] if len(parts) > 1 else ""))
+
+
 @dp.message(Command("tech","техперерыв"))
 async def cmd_tech(message: Message, command: CommandObject = None):
     """Только владелец: /tech 30 причина — закрыть бота, /tech off — открыть."""
     if message.from_user.id != OWNER_ID:
         return
-    raw = ((command.args if command else "") or "").strip()
-    if not raw:
-        st = tech_get()
-        if st["left"] > 0:
-            return await message.reply(
-                f"🛠 Техперерыв: осталось <b>{dur(st['left'])}</b>\nПричина: {st['reason'] or '—'}\n\n"
-                "Снять: <code>/tech off</code>")
-        return await message.reply("Формат: <code>/tech 30 причина</code> или <code>/tech 2ч обновляемся</code>\n"
-                                   "Снять: <code>/tech off</code>")
-    if raw.lower() in ("off", "stop", "выкл", "снять", "0"):
-        tech_off()
-        return await message.reply("✅ Техперерыв снят — бот снова открыт.")
-    parts = raw.split(maxsplit=1)
-    mins = _parse_minutes(parts[0])
-    if mins <= 0:
-        return await message.reply("Укажи время: <code>/tech 30 причина</code>")
-    reason = parts[1].strip() if len(parts) > 1 else "Технические работы"
-    st = tech_set(mins, reason)
-    await message.reply(f"🛠 <b>Техперерыв включён</b>\n⏳ До: "
-                        f"{datetime.fromtimestamp(st['until'], MSK).strftime('%d.%m %H:%M')}\n"
-                        f"📝 {st['reason']}")
+    await message.reply(tech_apply((command.args if command else "") or ""))
 
 
 @dp.message(Command("keeper"))
