@@ -120,6 +120,8 @@ ARCHIVE_MAX = 90_000_000_000                                   # 90ккк в а�
 MAX_BET = int(os.getenv("MAX_BET", "1000000000"))
 MAX_TRANSFER = int(os.getenv("MAX_TRANSFER", "1000000000"))
 REF_PERCENT = 2
+REF_CAP = 1_000_000          # максимум за одного реферала, 1кк
+REF_SIGNUP_BONUS = 25_000    # входит в лимит REF_CAP
 BONUS_AMOUNT = 2500
 MINT_COST = 10_000
 IMAGE_PATH = "image.png"
@@ -1206,6 +1208,28 @@ def refresh_title(uid: int, total: int):
     update_user(uid, **upd)
 
 
+def referral_verified(u: Dict[str, Any]) -> bool:
+    """Реферал считается только у живого аккаунта с юзернеймом, который уже играл."""
+    return bool(str(u.get("username") or "").strip()) and int(u.get("total_games") or 0) >= 1 \
+        and not int(u.get("is_scammer") or 0)
+
+
+def referral_add(uid: int, referrer: int, amount: int) -> int:
+    """Начисляет бонус за реферала с лимитом REF_CAP на каждого приглашённого."""
+    amount = int(amount or 0)
+    if amount <= 0 or not referrer or int(referrer) == int(uid):
+        return 0
+    row = q("SELECT total_earned FROM referrals WHERE referrer_id=? AND referred_id=?", (int(referrer), int(uid)), one=True)
+    got = int(row["total_earned"] or 0) if row else 0
+    amount = min(amount, REF_CAP - got)
+    if amount <= 0:
+        return 0
+    x("UPDATE users SET referral_earnings=referral_earnings+? WHERE user_id=?", (amount, int(referrer)))
+    x("UPDATE referrals SET total_earned=total_earned+?, reward_given=1 WHERE referrer_id=? AND referred_id=?",
+      (amount, int(referrer), int(uid)))
+    return amount
+
+
 def settle(uid: int, game: str, bet: int, payout: int, detail: str = "") -> int:
     """Начисляет выплату, пишет статистику/историю/квесты/реф-бонус. Ставка уже списана. Возвращает баланс."""
     bet, payout = int(bet), int(payout)
@@ -1226,11 +1250,10 @@ def settle(uid: int, game: str, bet: int, payout: int, detail: str = "") -> int:
         quest_inc(uid, "wins")
     u = get_user(uid)
     refresh_title(uid, u["total_games"])
-    if u["referred_by"] and bet > 0:
+    if u["referred_by"] and bet > 0 and referral_verified(u):
         cut = bet * REF_PERCENT // 100
         if cut > 0:
-            x("UPDATE users SET referral_earnings=referral_earnings+? WHERE user_id=?", (cut, u["referred_by"]))
-            x("UPDATE referrals SET total_earned=total_earned+? WHERE referred_id=?", (cut, uid))
+            referral_add(uid, int(u["referred_by"]), cut)
     try:
         snow_key = f"snowdrop:{uid}:{today()}"
         st = json.loads(kv_get(snow_key) or "{}")
@@ -1440,6 +1463,100 @@ class Throttle(BaseMiddleware):
 
 
 dp.message.outer_middleware(Throttle())
+
+
+# ============================ ЧАТ-БОТ: АНТИСПАМ И 18+ ============================
+CHAT_SPAM_KEY = "chat:antispam"
+CHAT_NSFW_KEY = "chat:nsfw"
+CHAT_NSFW_RE = re.compile(
+    r"(?i)(?:^|[^a-zа-яё0-9])(?:порн\w*|секс\w*|интим\w*|эрот\w*|18\s*\+|nsfw|porn\w*|nude|hentai|xxx|onlyfans)")
+_SPAM_TIMES: Dict[int, deque] = {}
+_SPAM_TEXT: Dict[int, Tuple[str, float]] = {}
+_BOT_RIGHTS: Dict[int, float] = {}
+_WARNED: Dict[int, float] = {}
+
+
+def chat_flag(key: str, default: str = "1") -> bool:
+    return (kv_get(key) if kv_get(key) is not None else default) == "1"
+
+
+def chat_flag_set(key: str, on: bool):
+    kv_set(key, "1" if on else "0")
+
+
+async def _bot_can_delete(chat_id: int) -> bool:
+    ts = _BOT_RIGHTS.get(chat_id, 0)
+    if time.time() - ts < 600:
+        return ts > 0
+    ok = False
+    try:
+        me = await bot.get_me()
+        mem = await bot.get_chat_member(chat_id, me.id)
+        ok = mem.status == "creator" or bool(getattr(mem, "can_delete_messages", False))
+    except Exception:
+        log.debug("bot rights check", exc_info=True)
+    _BOT_RIGHTS[chat_id] = time.time() if ok else -time.time()
+    return ok
+
+
+async def _auto_delete(chat_id: int, msg_id: int, delay: int = 9):
+    await asyncio.sleep(delay)
+    try:
+        await bot.delete_message(chat_id, msg_id)
+    except Exception:
+        pass
+
+
+async def _chat_warn(m: Message, text: str):
+    if time.time() - _WARNED.get(m.from_user.id, 0) < 60:
+        return
+    _WARNED[m.from_user.id] = time.time()
+    try:
+        w = await m.reply(text)
+        asyncio.create_task(_auto_delete(m.chat.id, w.message_id, 9))
+    except Exception:
+        pass
+
+
+class ChatMod(BaseMiddleware):
+    """Антиспам и фильтр 18+ во всех групповых чатах. Всё через кэш, без лишних запросов."""
+
+    async def __call__(self, handler, event, data):
+        if not isinstance(event, Message) or event.chat.type not in ("group", "supergroup"):
+            return await handler(event, data)
+        tu = event.from_user
+        if tu is None or tu.is_bot or is_admin(tu.id):
+            return await handler(event, data)
+        text = (event.text or event.caption or "").strip()
+        if not text:
+            return await handler(event, data)
+        hits = []
+        if chat_flag(CHAT_NSFW_KEY) and CHAT_NSFW_RE.search(text):
+            hits.append("18+")
+        if chat_flag(CHAT_SPAM_KEY):
+            t = time.monotonic()
+            dq = _SPAM_TIMES.setdefault(tu.id, deque(maxlen=20))
+            dq.append(t)
+            flood = sum(1 for x in dq if t - x < 7) >= 6
+            prev, prev_t = _SPAM_TEXT.get(tu.id, ("", 0.0))
+            dup = bool(prev) and text == prev and t - prev_t < 30
+            _SPAM_TEXT[tu.id] = (text, t)
+            if flood or dup:
+                hits.append("спам")
+        if not hits:
+            return await handler(event, data)
+        if not await _bot_can_delete(event.chat.id):
+            return await handler(event, data)
+        try:
+            await event.delete()
+        except Exception:
+            log.debug("chat mod delete failed", exc_info=True)
+            return await handler(event, data)
+        await _chat_warn(event, "🚫 Удалено: " + ("контент 18+" if "18+" in hits else "спам/флуд"))
+        return None
+
+
+dp.message.outer_middleware(ChatMod())
 
 
 @dp.callback_query(F.data == "check_sub")
@@ -1928,6 +2045,7 @@ def mines_open(sid: int, uid: int, i: int) -> dict:
     if i in st["mines"]:
         if not sess_close(sid, "lost"):
             return {"err": "Игра уже завершена"}
+        st["hit"] = i
         f = mines_finish(s, "lost")
         return {"status": "lost", "state": st, "bet": s["bet"], **f}
     st["open"].append(i)
@@ -1963,7 +2081,7 @@ def mines_kb(sid: int, st: dict, over: bool = False) -> InlineKeyboardMarkup:
         for c in range(5):
             i = r * 5 + c
             if over:
-                icon = "mines" if i in mines else (safe_icon if i in opened else "question")
+                icon = ("crash" if i == st.get("hit") else "mines") if i in mines else (safe_icon if i in opened else "question")
                 row.append(btn("\u200b", "noop", icon=icon))
             elif i in opened:
                 row.append(btn("\u200b", "noop", icon=safe_icon))
@@ -2539,20 +2657,38 @@ async def cb_hilo(cb: CallbackQuery):
 TT_LINES = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6)]
 
 
+TT_SYM = {"-": " ", "X": "✖️", "O": "⭕"}
+
+
 def tt_kb(sid: int, board: str, over: bool = False) -> InlineKeyboardMarkup:
-    sym = {"-": "question", "X": "ttt", "O": "star"}
-    rows = [[btn("\u200b",
-                 "noop" if over or board[r * 3 + c] != "-" else f"tt:m:{sid}:{r * 3 + c}",
-                 icon=sym[board[r * 3 + c]]) for c in range(3)] for r in range(3)]
+    rows = []
+    for r in range(3):
+        row = []
+        for c in range(3):
+            i = r * 3 + c
+            mark = board[i]
+            style = "danger" if mark == "X" else ("primary" if mark == "O" else None)
+            row.append(btn(TT_SYM[mark], "noop" if over or mark != "-" else f"tt:m:{sid}:{i}",
+                           style=style if mark != "-" else None))
+        rows.append(row)
     if not over:
         rows.append([btn("Сдаться", f"tt:q:{sid}", icon="door", style="danger")])
     return kb(*rows)
 
 
+def tt_board(board: str) -> str:
+    cells = [TT_SYM[ch] if ch != "-" else "▫️" for ch in board]
+    return "  ".join(" ".join(cells[r * 3:r * 3 + 3]) for r in range(0, 1)) + \
+        "\n" + "  ".join(" ".join(cells[3:6])) + "\n" + "  ".join(" ".join(cells[6:9]))
+
+
 def tt_text(st: dict, bet: int, extra: str = "") -> str:
     turn = st["names"][str(st["turn"])]
-    return (f"{E('ttt')} <b>КРЕСТИКИ-НОЛИКИ</b>\n❌ {esc(st['names'][str(st['p1'])])}  vs  ⭕ {esc(st['names'][str(st['p2'])])}\n"
-            f"💸 Ставка: {fmt(bet)} (банк {fmt(bet * 2)})\n" + (extra or f"Ходит: <b>{esc(turn)}</b>"))
+    return (f"{E('ttt')} <b>КРЕСТИКИ-НОЛИКИ</b>\n"
+            f"✖️ {esc(st['names'][str(st['p1'])])}  vs  ⭕ {esc(st['names'][str(st['p2'])])}\n"
+            f"💸 Ставка: {fmt(bet)} (банк {fmt(bet * 2)})\n"
+            f"<blockquote>{tt_board(st['board'])}</blockquote>\n"
+            + (extra or f"Ходит: <b>{esc(turn)}</b>"))
 
 
 @dp.message(P("кн", "крестики"))
@@ -3155,9 +3291,9 @@ def try_referral(uid: int, code: str):
     if not r or r["user_id"] == uid:
         return
     update_user(uid, referred_by=r["user_id"])
-    x("INSERT INTO referrals(referrer_id,referred_id,created_at) VALUES(?,?,?)", (r["user_id"], uid, now()))
-    add_coin(r["user_id"], 25_000)
-    x("UPDATE users SET referral_earnings=referral_earnings+25000 WHERE user_id=?", (r["user_id"],))
+    x("INSERT INTO referrals(referrer_id,referred_id,created_at,reward_given,total_earned) VALUES(?,?,?,0,0)",
+      (r["user_id"], uid, now()))
+    referral_add(uid, int(r["user_id"]), REF_SIGNUP_BONUS)
 
 
 @dp.message(Command("start"))
@@ -4181,14 +4317,23 @@ async def f_ck_amount(m: Message, state: FSMContext, d, txt):
 async def f_ck_acts(m: Message, state: FSMContext, d, txt):
     if not txt.isdigit() or not 1 <= int(txt) <= 100000:
         return await m.reply("Введи число активаций (1-100000).")
-    acts, amt = int(txt), d["amount"]
+    await step(m, state, "ck_name", "Название чека (например <b>Приз за конкурс</b>). Пропустить — «-»:",
+               amount=d["amount"], acts=int(txt))
+
+
+@flow("ck_name")
+async def f_ck_name(m: Message, state: FSMContext, d, txt):
+    acts, amt = int(d["acts"]), int(d["amount"])
     if not spend(m.from_user.id, amt * acts):
         await state.clear()
         return await m.reply(f"{E('lock')} Нужно {fmt(amt * acts)} RCOIN.")
+    name = "" if txt.strip() in ("-", "") else txt.strip()[:200]
     cid = gen_code()
-    x("INSERT INTO checks(check_id,owner_id,amount,max_activations,created_at) VALUES(?,?,?,?,?)", (cid, m.from_user.id, amt, acts, now()))
+    x("INSERT INTO checks(check_id,owner_id,amount,max_activations,description,created_at) VALUES(?,?,?,?,?,?)",
+      (cid, m.from_user.id, amt, acts, name, now()))
     await state.clear()
-    await m.reply(box(f"{E('check')} <b>Чек создан!</b>", f"🆔 <code>{cid}</code>", f"💰 {fmt(amt)} × {acts} = {fmt(amt * acts)} RCOIN",
+    await m.reply(box(f"{E('check')} <b>Чек создан!</b>", f"📝 {esc(name) if name else 'без названия'}",
+                      f"🆔 <code>{cid}</code>", f"💰 {fmt(amt)} × {acts} = {fmt(amt * acts)} RCOIN",
                       f"🔗 <code>{deeplink('check_' + cid)}</code>"))
 
 
@@ -4300,12 +4445,31 @@ async def cmd_promo_create(message: Message):
 @view("refs")
 async def v_refs(uid: int, private: bool):
     u = get_user(uid)
+    rows = q("SELECT r.referred_id, r.total_earned, r.created_at, "
+             "COALESCE(NULLIF(u2.display_name,''),NULLIF(u2.username,''),CAST(r.referred_id AS TEXT)) AS name, "
+             "u2.username AS uname, u2.total_games AS games "
+             "FROM referrals r LEFT JOIN users u2 ON u2.user_id=r.referred_id "
+             "WHERE r.referrer_id=? ORDER BY r.id DESC LIMIT 10", (uid,))
     n = q("SELECT COUNT(*) n FROM referrals WHERE referrer_id=?", (uid,), one=True)["n"]
     avail = u["referral_earnings"] - u["referral_withdrawn"]
-    t = (f"{E('referral')} <b>Реферальная система</b>\n\n👥 Приглашено: {n}\n💰 Заработано: {fmt(u['referral_earnings'])}\n"
-         f"💸 Выведено: {fmt(u['referral_withdrawn'])}\n📊 Доступно: <b>{fmt(avail)}</b>\n\n"
-         f"За каждого друга +25 000 RCOIN и {REF_PERCENT}% от его ставок.\n🔗 Твоя ссылка:\n<code>{deeplink(u['referral_code'])}</code>")
-    return t, kb([btn("Вывести всё", "ref:out", "balance")], [btn("Назад", "menu:profile", "door")])
+    lines = [f"{E('referral')} <b>Реферальная система</b>", "",
+             f"👥 Приглашено: <b>{n}</b> · засчитано: {len(rows)}",
+             f"💰 Заработано: {fmt(u['referral_earnings'])}",
+             f"💸 Выведено: {fmt(u['referral_withdrawn'])}",
+             f"📊 Доступно: <b>{fmt(avail)}</b>", "",
+             f"За друга: <b>+{fmt(REF_SIGNUP_BONUS)}</b> и {REF_PERCENT}% с его ставок.",
+             f"Лимит — <b>{fmt(REF_CAP)}</b> за одного реферала.",
+             "Считаются только живые аккаунты с юзернеймом, которые уже играли: твинки и пустышки не дают награду.", ""]
+    if rows:
+        lines.append("<b>Твои рефералы</b>")
+        for r in rows:
+            got = int(r["total_earned"] or 0)
+            mark = "✅" if got > 0 else "⏳"
+            cap = "макс." if got >= REF_CAP else f"{got * 100 // REF_CAP}%"
+            lines.append(f"{mark} {esc(str(r['name'])[:22])} — {fmt(got)} / {fmt(REF_CAP)} · {cap}")
+        lines.append("")
+    lines.append(f"🔗 Твоя ссылка:\n<code>{deeplink(u['referral_code'])}</code>")
+    return "\n".join(lines), kb([btn("Вывести всё", "ref:out", "balance")], [btn("Назад", "menu:profile", "door")])
 
 
 reg_view("refs", "рефералы", "реф")
@@ -5175,14 +5339,17 @@ CASES = [
                "Северное сияние Prime", "Капибара-миллиардер"]},
 ]
 CASE_BY_KEY = {c["key"]: c for c in CASES}
+CASE_RBP_RATE = 1000  # 1 RBP = 1000 RCOIN в кейсах
 
 
-def case_open(uid: int, key: str) -> dict:
+def case_rbp_price(price: int) -> int:
+    return max(1, (int(price) + CASE_RBP_RATE - 1) // CASE_RBP_RATE)
+
+
+def case_award(uid: int, key: str) -> dict:
     c = CASE_BY_KEY.get(str(key or ""))
     if not c:
         return {"ok": False, "err": "Такого кейса нет"}
-    if not spend(uid, c["price"]):
-        return {"ok": False, "err": f"Нужно {fmt(c['price'])} RCOIN"}
     name = random.choice(c["names"])
     nid = make_nft(uid, name, "common", "blank", f"Из кейса «{c['name']}». Арт откроется после улучшения.",
                    c["price"] * 2)
@@ -5192,6 +5359,54 @@ def case_open(uid: int, key: str) -> dict:
     return {"ok": True, "id": nid, "name": item["name"], "model": item["model"], "case": c["name"],
             "url": item["url"], "balance": get_user(uid)["balance_coin"],
             "item": item}
+
+
+def case_open(uid: int, key: str) -> dict:
+    c = CASE_BY_KEY.get(str(key or ""))
+    if not c:
+        return {"ok": False, "err": "Такого кейса нет"}
+    if not spend(uid, c["price"]):
+        return {"ok": False, "err": f"Нужно {fmt(c['price'])} RCOIN"}
+    return case_award(uid, key)
+
+
+def case_inv_get(uid: int) -> List[str]:
+    try:
+        data = json.loads(kv_get(f"case:inv:{int(uid)}") or "[]")
+    except Exception:
+        return []
+    return [str(k) for k in data if str(k) in CASE_BY_KEY]
+
+
+def case_inv_save(uid: int, items: List[str]):
+    kv_set(f"case:inv:{int(uid)}", json.dumps(items[:50]))
+
+
+def case_buy(uid: int, key: str, currency: str = "rcoin") -> dict:
+    c = CASE_BY_KEY.get(str(key or ""))
+    if not c:
+        return {"ok": False, "err": "Такого кейса нет"}
+    cur = "rbp" if str(currency).lower() == "rbp" else "rcoin"
+    price = case_rbp_price(c["price"]) if cur == "rbp" else int(c["price"])
+    col = "balance_point" if cur == "rbp" else "balance_coin"
+    if not spend(uid, price, col):
+        return {"ok": False, "err": f"Нужно {fmt(price)} {'RBP' if cur == 'rbp' else 'RCOIN'}"}
+    inv = case_inv_get(uid) + [c["key"]]
+    case_inv_save(uid, inv)
+    u = get_user(uid)
+    return {"ok": True, "inventory": inv, "balance": u["balance_coin"], "rbp": u["balance_point"],
+            "msg": f"Кейс «{c['name']}» в инвентаре"}
+
+
+def case_inv_open(uid: int, index: int) -> dict:
+    inv = case_inv_get(uid)
+    if not (0 <= int(index) < len(inv)):
+        return {"ok": False, "err": "Кейса нет в инвентаре"}
+    key = inv.pop(int(index))
+    case_inv_save(uid, inv)
+    res = case_award(uid, key)
+    res["inventory"] = inv
+    return res
 
 
 def nft_public(n: dict, ver: int = 0) -> dict:
@@ -6097,22 +6312,68 @@ async def boss_notify(payouts: Optional[List[Tuple[int, int]]]):
         pass
 
 
+# EV_BONUS_V1: ивентный бонус 5×5, день 1..7, каждый день больше клеток.
+EV_BONUS_MIN = 25_000
+
+
+def ev_bonus_state(uid: int) -> dict:
+    try:
+        st = json.loads(kv_get(f"evbonus:{uid}") or "{}")
+    except Exception:
+        st = {}
+    last = str(st.get("day") or "")
+    day = int(st.get("d") or 0)
+    if last == today():
+        return {"claimed": True, "day": day}
+    if last:
+        try:
+            prev = datetime.strptime(last, "%Y-%m-%d").date()
+        except ValueError:
+            prev = None
+        yesterday = (datetime.now(MSK).date() - timedelta(days=1))
+        if prev is None or prev < yesterday:
+            day = 0
+    return {"claimed": False, "day": min(day + 1, 7)}
+
+
+def ev_bonus_claim(uid: int) -> dict:
+    st = ev_bonus_state(uid)
+    if st["claimed"]:
+        return {"ok": False, "err": "Сегодняшний бонус уже забран — приходи завтра"}
+    day = int(st["day"])
+    cells = min(4 + day, 10)
+    wins = [random.randint(EV_BONUS_MIN, EV_BONUS_MIN * 4) for _ in range(cells)]
+    reward = sum(wins)
+    add_coin(uid, reward)
+    kv_set(f"evbonus:{uid}", json.dumps({"day": today(), "d": day}))
+    return {"ok": True, "day": day, "cells": cells, "reward": reward, "wins": wins}
+
+
+@dp.callback_query(F.data == "ev:bonus")
+async def cb_ev_bonus(cb: CallbackQuery):
+    res = ev_bonus_claim(cb.from_user.id)
+    if not res.get("ok"):
+        return await ans(cb, res.get("err") or "Не сейчас", True)
+    grid = "\n".join(" ".join("🎁" if (r * 5 + c) < res["cells"] else "▫️" for c in range(5)) for r in range(5))
+    await ans(cb, f"День {res['day']}: +{fmt(res['reward'])} RCOIN", True)
+    await cb.message.answer(box(f"🎄 <b>ИВЕНТНЫЙ БОНУС · ДЕНЬ {res['day']}/7</b>", grid,
+                                f"Открыто клеток: <b>{res['cells']}</b>",
+                                f"Выигрыш: <b>+{fmt(res['reward'])}</b> RCOIN"))
+
+
 @view("events")
 async def v_events(uid: int, private: bool):
     b = boss_state()
     pot = ev_pot()
+    eb = ev_bonus_state(uid)
+    eb_line = ("✅ сегодня забран" if eb["claimed"] else f"готов · день {eb['day']}/7")
     t = (f"{badge('ny')} <b>НОВОГОДНИЙ ИВЕНТ</b>\n\n"
-         f"{E('games')} <b>Новогодние игры</b> — 7 игр, джекпот <b>{fmt(pot)}</b> RCOIN\n"
-         f"   <code>игра снежки 10000</code> или кнопка ниже\n\n"
-         f"{E('diamond')} <b>Зимний склад</b> — {STASH_CELLS} ячейки в день, приз {fmt(STASH_MIN)}–{fmt(STASH_MAX)} + сувениры\n"
          f"{E('crash')} <b>Санта-босс</b> — {fmt(b['hp'])}/{fmt(b['max'])} HP\n<code>{bar(b['max'] - b['hp'], b['max'])}</code>\n"
-         f"{E('spin')} <b>Колесо удачи</b> — раз в 6 часов\n{E('treasury')} <b>Квесты</b> — ежедневные задания\n\n"
-         "Помоги Санте монетами: <code>помочь санте 100к</code>")
-    return t, kb([btn("Новогодние игры", "ev:games!", "games"), btn("Снежный марафон", "snowman:open", "item_1")],
-                 [btn("Зимний склад", "ev:stash", "diamond"), btn("Санта-босс", "ev:boss", "crash")],
-                 [btn("Колесо удачи", "ev:wheel", "spin"), btn("Квесты", "ev:quests", "treasury")],
-                 [btn("Новогодняя галочка", "ev:nybadge", "ny"), btn("Чеканить NFT", "ev:mint", "nft")],
-                 [btn("Мой склад", "menu:stash", "diamond")],
+         f"Бей Санту и забирай долю награды из казны.\n\n"
+         f"🎁 <b>Ивентный бонус</b> — {eb_line}\n"
+         f"День 1 — 5 клеток от {fmt(EV_BONUS_MIN)}, день 7 — 10 клеток.\n\n"
+         f"{E('games')} Новогодние игры · джекпот <b>{fmt(pot)}</b> RCOIN: <code>игра снежки 10000</code>")
+    return t, kb([btn("Санта-Босс", "ev:boss", "crash"), btn("Ивентный бонус", "ev:bonus", "donate")],
                  [btn("Назад", "menu:main", "door")])
 
 
@@ -7741,6 +8002,20 @@ async def f_adm_selfrank(m: Message, state: FSMContext, d, txt):
 MAILING_ACTIVE = False
 
 
+def tg_emoji_html(text: str, entities) -> str:
+    """Премиум-эмодзи из сообщения админа → HTML-теги tg-emoji (рассылка и посты)."""
+    ents = [e for e in (entities or [])
+            if str(getattr(e, "type", "")) == "custom_emoji" and getattr(e, "custom_emoji_id", None)]
+    if not ents:
+        return text
+    out = text
+    for e in sorted(ents, key=lambda e: e.offset, reverse=True):
+        fb = text[e.offset:e.offset + e.length] or "✨"
+        out = (out[:e.offset] + f'<tg-emoji emoji-id="{e.custom_emoji_id}">{escape(fb)}</tg-emoji>'
+               + out[e.offset + e.length:])
+    return out
+
+
 def _mailing_buttons(text: str):
     """Первый сегмент — текст, дальше пары «подпись | цель» (url или callback)."""
     parts = [p.strip() for p in str(text).split("|")]
@@ -7772,6 +8047,8 @@ async def mailing(m: Message, text: str, photo: str = ""):
         return await m.reply("⏳ Рассылка уже идёт.")
     if _is_file_id(text) and not photo:
         photo, text = text, ""
+    if m.entities and (m.text or "").strip() == str(text).strip():
+        text = tg_emoji_html(text, m.entities)
     body, markup = _mailing_buttons(text or "")
     MAILING_ACTIVE = True
     ids = [r["user_id"] for r in q("SELECT user_id FROM users")]
@@ -8851,6 +9128,27 @@ a.btn{text-decoration:none}
 .nav button svg{width:20px;height:20px}
 .nav button.on{color:#fff;background:linear-gradient(160deg,rgba(124,92,255,.5),rgba(20,24,48,.85));
   box-shadow:inset 0 0 0 1px rgba(150,160,255,.4),0 8px 18px rgba(0,0,0,.4)}
+/* SNOW_NAV_V1: снежный наст на верхней кромке и падающие снежинки внутри панели */
+.nav::before{content:"";position:absolute;left:6px;right:6px;top:-7px;height:11px;pointer-events:none;
+  background:
+    radial-gradient(13px 9px at 7% 100%,#fff 97%,transparent 100%),
+    radial-gradient(16px 10px at 27% 100%,#fff 97%,transparent 100%),
+    radial-gradient(12px 8px at 48% 100%,#fff 97%,transparent 100%),
+    radial-gradient(15px 10px at 69% 100%,#fff 97%,transparent 100%),
+    radial-gradient(12px 8px at 90% 100%,#fff 97%,transparent 100%);
+  filter:drop-shadow(0 1px 2px rgba(0,0,0,.35))}
+@keyframes snowDrift{from{background-position:0 -26px,18px -44px,34px -14px,50px -36px,62px -20px}
+  to{background-position:0 62px,18px 44px,34px 74px,50px 52px,62px 68px}}
+.nav::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;overflow:hidden;opacity:.85;
+  background-image:
+    radial-gradient(1.6px 1.6px at 6px 6px,#fff 99%,transparent),
+    radial-gradient(1.3px 1.3px at 22px 14px,#e9f2ff 99%,transparent),
+    radial-gradient(1.8px 1.8px at 38px 4px,#fff 99%,transparent),
+    radial-gradient(1.2px 1.2px at 52px 18px,#dfe9ff 99%,transparent),
+    radial-gradient(1.5px 1.5px at 66px 8px,#fff 99%,transparent);
+  background-size:72px 72px;background-repeat:repeat;
+  animation:snowDrift 7s linear infinite}
+@media (prefers-reduced-motion:reduce){.nav::after{animation:none}}
 /* ---------- модалки ---------- */
 .modal{position:fixed;inset:0;z-index:60;display:none;align-items:flex-end;justify-content:center;
   background:rgba(2,3,7,.72);backdrop-filter:blur(10px);padding:10px}
@@ -9463,7 +9761,6 @@ img,svg{max-width:100%}
   <div class="ticker glass" id="tickerBar"><div class="ticker-track" id="tickerTrack"></div></div>
 
   <section id="home" class="page active">
-    <div id="cardHome" style="margin-bottom:10px"></div>
     <div class="btabs">
       <button class="bt on" id="tabRcoin" onclick="balTab('rcoin')">RCOIN</button>
       <button class="bt" id="tabKeeper" onclick="balTab('keeper')">Keeper</button>
@@ -9482,6 +9779,7 @@ img,svg{max-width:100%}
     </div>
     <div id="homeKeeper" class="glass pad hide">
       <div class="h"><h2>Rubin Keeper</h2><span class="chip a">карта</span></div>
+      <div id="cardHome" style="margin-bottom:10px"></div>
       <div class="amt" style="position:static;margin:6px 0 2px"><b id="homeKeeperBal">—</b><span>RCOIN</span></div>
       <p class="sub" id="homeKeeperHint">Баланс карты Keeper</p>
       <button class="btn" style="margin-top:10px" onclick="go('profile')">Открыть карту</button>
@@ -9507,6 +9805,15 @@ img,svg{max-width:100%}
         <span class="chip a">REDO</span>
       </div>
       <div id="mkBox"><div class="skel" style="height:150px"></div></div>
+    </div>
+    <div class="glass pad" style="margin-top:10px">
+      <div class="h"><h2>Кейсы</h2><span class="chip a" id="caseCount">0</span></div>
+      <div class="casegrid" id="caseGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px">
+        <div class="skel" style="grid-column:1/-1;height:150px"></div>
+      </div>
+      <button class="btn" style="margin-top:10px" onclick="caseInv()">
+        <svg class="i sm"><use href="#i-cards"/></svg>Открыть кейсы
+      </button>
     </div>
   </section>
 
@@ -9909,7 +10216,7 @@ img,svg{max-width:100%}
   <button data-page="mining" onclick="go('mining')"><svg class="i"><use href="#i-rig"/></svg>Майнинг</button>
   <button data-page="games" onclick="go('games')"><svg class="i"><use href="#i-trophy"/></svg>Игры</button>
   <button data-page="tasks" onclick="go('tasks')"><svg class="i"><use href="#i-star"/></svg>Задания</button>
-  <button data-page="profile" onclick="go('profile')"><svg class="i"><use href="#i-user"/></svg>Я</button>
+  <button data-page="profile" onclick="go('profile')"><svg class="i"><use href="#i-user"/></svg>Профиль</button>
 </nav>
 
 <div class="toast" id="toast"></div>
@@ -9926,7 +10233,7 @@ var fmt = function(n){ return Math.floor(Number(n)||0).toLocaleString('ru-RU').r
 var num = function(v){ return Math.max(0, Math.floor(Number(v)||0)); };
 var safe = function(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); };
 var icon = function(n, cls){ return '<svg class="i '+(cls||'')+'"><use href="#i-'+n+'"/></svg>'; };
-var ME=null, CASES=[], NFTS=[], AR=null, SERVER_THEME='obsidian';
+var ME=null, CASES=[], NFTS=[], AR=null, SERVER_THEME='obsidian', PEPE_UPG={cat:40000000,mask:40000000,tree:15000000};
 var mineTimer=null, mineBase=0, mineRate=0, mineTs=0;
 
 function xhr(path, body, cb){
@@ -9981,7 +10288,7 @@ function go(p){
   Array.prototype.forEach.call(document.querySelectorAll('.page'), function(e){ e.classList.toggle('active', e.id===p); });
   Array.prototype.forEach.call(document.querySelectorAll('.nav button'), function(e){ e.classList.toggle('on', e.dataset.page===p); });
   window.scrollTo({top:0,behavior:'smooth'});
-  if(p==='cases') marketLoad();
+  if(p==='cases'){ marketLoad(); loadCases(); }
   if(p==='nft') loadNfts();
   if(p==='mining') loadMining(); else stopMining();
   if(p==='upgrade'){ if(!NFTS.length) loadNfts(); loadArchive(); }
@@ -10077,6 +10384,7 @@ function balTab(k){
   if(k==='keeper') homeKeeperLoad();
 }
 function homeKeeperLoad(){
+  if(!CARD) cardLoad();
   api('card_state',{}).then(function(j){
     if(!j || !j.ok) return;
     var b=$('homeKeeperBal'); if(b) b.textContent=fmt(j.keeper||0);
@@ -10682,9 +10990,11 @@ function loadCases(){
   if(CASES.length) return renderCases();
   apiRead('cases_state').then(function(j){
     if(!j.ok) return;
-    CASES = j.cases||[]; if(j.balance!=null) setBal(j.balance); renderCases();
+    CASES = j.cases||[]; CINV = j.inventory||[];
+    if(j.balance!=null) setBal(j.balance); renderCases();
   });
 }
+var CINV=[];
 function renderCases(){
   var cc=$('caseCount'); if(cc) cc.textContent = CASES.length;
   var g=$('caseGrid'); if(!g) return;
@@ -10694,9 +11004,60 @@ function renderCases(){
       +'<span class="tag">'+safe(c.tag)+'</span>'
       +'<div class="art">'+caseIcon(c.key)+'</div>'
       +'<b>'+safe(c.name)+'</b>'
-      +'<div class="pr">'+icon('coin','xs')+fmt(c.price)+' RCOIN</div>'
-      +'<button class="op" onclick="openCase(\''+safe(c.key)+'\')">Открыть</button></div>';
+      +'<div class="pr">'+icon('coin','xs')+fmt(c.price)+' RCOIN · '+fmt(c.rbp||0)+' RBP</div>'
+      +'<div class="rowz" style="margin-top:8px">'
+      +'<button class="mini" onclick="caseBuy(\''+safe(c.key)+'\',\'rcoin\')">RCOIN</button>'
+      +'<button class="mini" onclick="caseBuy(\''+safe(c.key)+'\',\'rbp\')">RBP</button></div></div>';
   }).join('');
+}
+function caseBuy(key,cur){
+  api('case_buy',{key:key,currency:cur}).then(function(j){
+    if(!j.ok){ return toast(j.err||'Не удалось'); }
+    if(j.balance!=null) setBal(j.balance);
+    if(j.rbp!=null && ME) ME.rbp=j.rbp;
+    CINV=j.inventory||CINV; toast(j.msg||'Кейс в инвентаре');
+    caseInv();
+  });
+}
+function caseInv(){
+  apiRead('cases_state').then(function(j){
+    if(!j.ok){ return toast(j.err||'Не удалось'); }
+    CINV=j.inventory||[]; if(j.balance!=null) setBal(j.balance); CASES=j.cases||CASES;
+    var h='<div class="shead"><h3>Кейсы в инвентаре</h3><button class="xb" onclick="closeModal()">'+icon('x','sm')+'</button></div>';
+    if(!CINV.length){ h+='<div class="empty">Пусто. Купи кейс — он появится здесь.</div>'; }
+    else{
+      h+='<div class="pickgrid">';
+      CINV.forEach(function(c,i){
+        h+='<div class="pick" onclick="openInvCase('+i+')"><div style="display:grid;place-items:center;color:#c9d3ff">'+caseIcon(c.key,'lg')+'</div>'
+          +'<b>'+safe(c.name)+'</b><span class="chip a">Открыть</span></div>';
+      });
+      h+='</div>';
+    }
+    showSheet(h);
+  });
+}
+function openInvCase(i){
+  var h='<div class="shead"><h3>Выбери клетку</h3><button class="xb" onclick="closeModal()">'+icon('x','sm')+'</button></div>'
+    +'<p class="sub" style="margin:4px 0 8px">Три на три: за каждой клеткой спрятан подарок.</p>'
+    +'<div class="pickgrid" style="grid-template-columns:repeat(3,1fr)">';
+  for(var c=0;c<9;c++){ h+='<div class="pick" onclick="pickCaseCell('+i+','+c+')"><div style="display:grid;place-items:center;color:#c9d3ff">'+icon('gift','lg')+'</div><b>'+(c+1)+'</b></div>'; }
+  showSheet(h+'</div>');
+}
+function pickCaseCell(i, cell){
+  showSheet('<div style="text-align:center;padding:14px"><div style="display:grid;place-items:center;color:#c9d3ff">'+icon('gift','xl')+'</div>'
+    +'<h3 style="margin-top:10px">Открываем клетку '+(cell+1)+'…</h3></div>');
+  api('case_inv_open',{index:i,cell:cell}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не удалось'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    haptic(); confetti(70); CINV=j.inventory||[];
+    showSheet('<div style="text-align:center"><span class="chip a">'+safe(j.case)+'</span>'
+      +'<img class="fullimg" src="'+safe(j.url)+'" alt="" style="margin:10px 0">'
+      +'<h3>'+safe(j.name)+' <span class="chip">#'+j.id+'</span></h3>'
+      +'<p class="sub" style="margin-top:5px">Коллекционный подарок · личный номер</p>'
+      +'<div class="rowz" style="margin-top:10px"><button class="btn" onclick="closeModal();go(\'nft\')">'+icon('cards','sm')+'В коллекцию</button>'
+      +'<button class="btn ghost" onclick="caseInv()">Ещё кейсы</button></div></div>');
+    NFTS=[]; loadNfts();
+  });
 }
 function openCase(key){
   var c = CASES.filter(function(x){ return x.key===key; })[0]; if(!c) return;
@@ -10721,6 +11082,7 @@ function loadNfts(){
   return apiRead('nft_state').then(function(j){
     if(!j.ok) return;
     NFTS = j.items||[]; if(j.balance!=null) setBal(j.balance);
+    if(j.pepe_upg) PEPE_UPG = j.pepe_upg;
     $('nftCount').textContent = NFTS.length;
     var g=$('nftGrid');
     if(!NFTS.length){ g.innerHTML='<div class="empty" style="grid-column:1/-1">Пусто. Купи Redo в маркете.</div>'; return; }
@@ -10849,6 +11211,10 @@ function openNft(id){
       +'<div class="st"><span>Оценка</span><b>'+fmt(n.value)+'</b></div></div>'
       +'<div class="rowz" style="margin-top:8px"><button class="btn ghost" onclick="pinNft('+n.id+',\'profile\')">'+icon('user','sm')+'В профиль</button>'
       +'<button class="btn ghost" onclick="pinNft('+n.id+',\'balance\')">'+icon('coin','sm')+'В баланс</button></div>'
+      +((n.kind==='pepe') ? '<div class="rowz" style="margin-top:8px">'
+        +'<button class="btn ghost" onclick="pepeUp('+n.id+',\'cat\')">Кот · '+fmt(PEPE_UPG.cat||0)+'</button>'
+        +'<button class="btn ghost" onclick="pepeUp('+n.id+',\'mask\')">Маска · '+fmt(PEPE_UPG.mask||0)+'</button>'
+        +'<button class="btn ghost" onclick="pepeUp('+n.id+',\'tree\')">Ёлка · '+fmt(PEPE_UPG.tree||0)+'</button></div>' : '')
       +((n.kind==='redo' && !(n.craft_stage>0) && !(n.level>=10)) ? '<button class="btn" style="margin-top:8px" onclick="redoOpen('+n.id+')">'+icon('star','sm')+'Улучшения Redo</button>' : '')
       +'<button class="btn ghost" style="margin-top:8px" onclick="nftTransfer('+n.id+')">'+icon('gift','sm')+'Передать</button>'
       +'<button class="btn red" style="margin-top:8px" onclick="archiveNft('+n.id+')">'+icon('lock','sm')+'В NFT-архив</button></div>');
@@ -10875,6 +11241,13 @@ function upgradeNft(id){
     if(!j.ok){ toast(j.err||'Не вышло'); return; }
     if(j.balance!=null) setBal(j.balance);
     toast(j.msg||'Улучшено'); NFTS=[]; loadNfts(); openNft(id);
+  });
+}
+function pepeUp(id, target){
+  api('pepe_upgrade',{id:id,target:target}).then(function(j){
+    if(!j.ok){ toast(j.err||'Не вышло'); return; }
+    if(j.balance!=null) setBal(j.balance);
+    confetti(40); toast(j.msg||'Pepe улучшена'); NFTS=[]; loadNfts(); closeModal();
   });
 }
 function redoOpen(id){
@@ -12706,6 +13079,153 @@ function nyOpen(){
     }
   });
 })();
+/* ===== RUBIN UI v15: тач-меню, полноэкранные игры, монетка ===== */
+(function(){
+  var css = document.createElement('style');
+  css.textContent = `
+  .nav,.nav button{touch-action:none!important}
+  .modal{align-items:flex-end}
+  .modal .sheet{
+    height:calc(100dvh - 10px);max-height:none;border-radius:26px 26px 0 0;
+    display:flex;flex-direction:column;
+  }
+  .modal .sheet>#wgBody{flex:1;overflow:auto}
+
+  .wg-coin-wrap{display:grid;place-items:center;margin:14px 0 6px;perspective:800px}
+  .wg-coin{width:96px;height:96px;border-radius:50%;position:relative;transform-style:preserve-3d;
+    background:radial-gradient(circle at 35% 30%,#2a2a2a,#0b0b0b 70%);
+    border:1px solid rgba(255,255,255,.35);
+    box-shadow:0 0 0 6px rgba(255,255,255,.05),0 18px 40px rgba(0,0,0,.7);
+    display:grid;place-items:center;color:#fff;font:900 34px Inter,"Segoe UI",sans-serif}
+  .wg-coin:before{content:"";position:absolute;inset:10px;border-radius:50%;border:1px solid rgba(255,255,255,.25)}
+  .wg-coin.flip{animation:wgflip .9s cubic-bezier(.3,.1,.2,1)}
+  @keyframes wgflip{
+    0%{transform:rotateY(0) translateY(0)}
+    35%{transform:rotateY(540deg) translateY(-26px) scale(1.06)}
+    70%{transform:rotateY(1080deg) translateY(-8px)}
+    100%{transform:rotateY(1440deg) translateY(0)}
+  }
+  `;
+  document.head.appendChild(css);
+
+  function ready(fn){
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function(){ setTimeout(fn, 800); });
+    else setTimeout(fn, 800);
+  }
+  ready(function(){
+    var nav = document.querySelector('.nav');
+    if (nav) {
+      nav.addEventListener('pointerdown', function(e){ e.preventDefault(); }, {passive:false, capture:true});
+    }
+
+    function coinize(){
+      var body = document.getElementById('wgBody');
+      if (!body || body.querySelector('.wg-coin-wrap')) return;
+      var txt = body.textContent || '';
+      if (txt.indexOf('Орёл') < 0) return;
+      var wrap = document.createElement('div');
+      wrap.className = 'wg-coin-wrap';
+      wrap.innerHTML = '<div class="wg-coin" id="wgCoinVisual">R</div>';
+      body.insertBefore(wrap, body.firstChild);
+      body.addEventListener('click', function(e){
+        var b = e.target.closest && e.target.closest('.wg-btn');
+        if (!b) return;
+        var c = document.getElementById('wgCoinVisual');
+        if (!c) return;
+        c.classList.remove('flip');
+        void c.offsetWidth;
+        c.classList.add('flip');
+      }, true);
+    }
+    if (window.MutationObserver) {
+      new MutationObserver(function(){ setTimeout(coinize, 30); }).observe(document.body, {childList:true, subtree:true});
+    }
+    setInterval(coinize, 1200);
+  });
+})();
+/* ===== RUBIN UI v16: рулетка ===== */
+(function(){
+  var css = document.createElement('style');
+  css.textContent = `
+  #rrWrap{overflow:hidden;border-radius:14px;border:1px solid rgba(255,255,255,.12);background:#080808;margin:12px 0}
+  .rr-strip{display:flex;gap:4px;padding:8px 0;transition:transform 2.6s cubic-bezier(.08,.8,.12,1);will-change:transform}
+  .rr-cell{flex:0 0 44px;height:44px;border-radius:10px;display:grid;place-items:center;font:800 12px Inter,"Segoe UI",sans-serif;color:#fff}
+  .rr-red{background:#7a1d24;border:1px solid #b33}
+  .rr-black{background:#151515;border:1px solid #333}
+  .rr-green{background:#1c5b3a;border:1px solid #3fa}
+  .rr-colors{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:10px}
+  .rr-colors button{height:46px;border-radius:14px;border:1px solid rgba(255,255,255,.16);color:#fff;font:800 12px Inter,"Segoe UI",sans-serif;touch-action:manipulation}
+  `;
+  document.head.appendChild(css);
+
+  function ready(fn){
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function(){ setTimeout(fn, 900); });
+    else setTimeout(fn, 900);
+  }
+
+  function rrOpen(){
+    var sheet = document.getElementById('sheet'), modal = document.getElementById('modal');
+    if (!sheet || !modal) return;
+    sheet.innerHTML =
+      '<div class="h"><h2>Рулетка</h2><button class="mini" onclick="closeModal()">Закрыть</button></div>' +
+      '<p class="tiny">Красное и чёрное ×2, зеро ×14. Ставка в RCOIN.</p>' +
+      '<div class="betrow"><input id="rrBet" type="number" value="10000" step="1000" min="1000" inputmode="numeric">' +
+      '<button class="mini" onclick="document.getElementById(\'rrBet\').value=10000">10К</button>' +
+      '<button class="mini" onclick="document.getElementById(\'rrBet\').value=100000">100К</button></div>' +
+      '<div id="rrWrap"><div class="rr-strip" id="rrStrip"></div></div>' +
+      '<div class="rr-colors"><button class="rr-red" data-c="red">Красное ×2</button>' +
+      '<button class="rr-black" data-c="black">Чёрное ×2</button>' +
+      '<button class="rr-green" data-c="green">Зеро ×14</button></div>' +
+      '<div id="rrRes" class="tiny" style="margin-top:10px;text-align:center"></div>';
+    modal.classList.add('show');
+
+    var strip = document.getElementById('rrStrip'), html = [];
+    for (var i = 0; i < 60; i++) {
+      var cls = i % 3 === 0 ? 'rr-red' : (i % 3 === 1 ? 'rr-black' : 'rr-green');
+      html.push('<div class="rr-cell ' + cls + '">' + (i === 50 ? '?' : (i % 10)) + '</div>');
+    }
+    strip.innerHTML = html.join('');
+    strip.style.transform = 'translateX(0px)';
+    sheet.querySelectorAll('.rr-colors button').forEach(function(b){
+      b.addEventListener('click', function(){ rrSpin(b.dataset.c); });
+    });
+  }
+
+  var busy = false;
+  function rrSpin(color){
+    if (busy) return; busy = true;
+    var betEl = document.getElementById('rrBet');
+    var bet = parseInt(betEl ? betEl.value : '0', 10) || 0;
+    api('web_roulette', {bet: bet, color: color}).then(function(j){
+      busy = false;
+      if (!j || !j.ok) { if (window.toast) toast((j && j.err) || 'Ошибка'); return; }
+      if (j.balance != null && window.setBal) setBal(j.balance);
+      var strip = document.getElementById('rrStrip'), wrap = document.getElementById('rrWrap');
+      if (!strip || !wrap) return;
+      var cell = strip.children[50];
+      cell.className = 'rr-cell ' + (j.color === 'green' ? 'rr-green' : (j.color === 'red' ? 'rr-red' : 'rr-black'));
+      cell.textContent = j.number;
+      var target = 50 * 48 - (wrap.clientWidth / 2 - 22);
+      strip.style.transform = 'translateX(-' + Math.max(0, target) + 'px)';
+      setTimeout(function(){
+        var el = document.getElementById('rrRes');
+        if (el) el.innerHTML = j.win
+          ? '<b class="win">' + j.number + ' · ' + j.color + ' · +' + fmt(j.payout) + ' RCOIN</b>'
+          : '<b class="lose">' + j.number + ' · ' + j.color + ' · проигрыш</b>';
+        if (j.win && window.confetti) confetti(40);
+      }, 2700);
+    });
+  }
+
+  ready(function(){
+    if (window.__rrHooked) return;
+    window.__rrHooked = true;
+    var old = window.openGame;
+    if (typeof old === 'function') {
+      window.openGame = function(id){ return id === 'wheel' ? rrOpen() : old(id); };
+    }
+  });
+})();
 
 document.querySelectorAll('script[src*=telegram-web-app]').forEach(function(s){ s.remove(); });
 </script>
@@ -13538,6 +14058,30 @@ def api_web_mines(u, body):
     return {"ok": True, "state": _mines_view(st)}
 
 
+def api_web_roulette(u, body):
+    uid = u["user_id"]
+    try:
+        bet = int(body.get("bet") or 0)
+    except (TypeError, ValueError):
+        bet = 0
+    color = str(body.get("color") or "").lower()
+    if color not in ("red", "black", "green"):
+        return {"ok": False, "err": "Выбери цвет"}
+    if bet <= 0:
+        return {"ok": False, "err": "Неверная ставка"}
+    if not spend(uid, bet):
+        return {"ok": False, "err": "Недостаточно RCOIN"}
+    fair = fair_new(uid, "roulette")
+    number, _ = _fair_index(fair["server_seed"], f"{fair['client_seed']}:{fair['nonce']}:roulette", 37)
+    reds = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
+    got = "green" if number == 0 else ("red" if number in reds else "black")
+    mult = 14 if got == "green" else 2
+    payout = bet * mult if got == color else 0
+    bal = settle(uid, "roulette", bet, payout, f"n={number} {got}")
+    return {"ok": True, "number": number, "color": got, "win": payout > 0,
+            "payout": payout, "balance": bal, "fair": fair_public(fair, True)}
+
+
 @web.middleware
 async def _compress(request: web.Request, handler):
     resp = await handler(request)
@@ -13596,7 +14140,7 @@ async def start_web():
     routes = {"upg_coin_nft": api_upg_coin_nft, "upg_coin_coin": api_upg_coin_coin, "upg_modes": api_upg_modes,
               "db_status": api_db_status, "ledger": api_ledger, "market_admin": api_market_admin_create, "market_redo": api_market_redo, "market": api_market_state, "arena_roster": api_arena_roster, "arena_roster_add": api_arena_roster_add, "me": a_me, "arena": a_arena, "arena_join": a_arena_join, "arena_add": a_arena_add, "arena_leave": a_arena_leave,
               "snowman_state": a_snowman_state, "snowman_collect": a_snowman_collect, "snowman_build": a_snowman_build,
-              "web_coin": api_web_coin, "web_dice": api_web_dice, "web_mines": api_web_mines, "web_tower": api_web_tower,
+              "web_coin": api_web_coin, "web_dice": api_web_dice, "web_mines": api_web_mines, "web_tower": api_web_tower, "web_roulette": api_web_roulette,
               "card_state": api_card_state, "card_buy": api_card_buy, "card_save": api_card_save,
               "card_color": api_card_buy_color, "card_skin": api_card_buy_skin, "market_web": api_market_web, "mafia": api_mafia,
               "card_topup": api_card_topup, "card_withdraw": api_card_withdraw,
@@ -13609,8 +14153,8 @@ async def start_web():
                    "nft_photo": api_nft_photo, "avatar_upload": api_avatar_upload, "nft_to_archive": api_nft_to_archive,
                    "nft_transfer": api_nft_transfer,
                    "archive_spin_coins": api_archive_spin_coins,
-                   "cases_state": api_cases_state, "case_open": api_case_open,
-                   "nft_upgrade": api_nft_upgrade, "admin_nft_create": api_admin_nft_create,
+                   "cases_state": api_cases_state, "case_open": api_case_open, "case_buy": api_case_buy, "case_inv_open": api_case_inv_open,
+                   "nft_upgrade": api_nft_upgrade, "pepe_upgrade": api_pepe_upgrade, "admin_nft_create": api_admin_nft_create,
                    "redo_upgrade": api_redo_upgrade, "redo_craft": api_redo_craft,
                    "redo_state": api_redo_craft_state,
                    "admin_nft_grant": api_admin_nft_grant, "admin_selfwipe": api_admin_selfwipe,
@@ -14164,8 +14708,65 @@ def chatbot_kb() -> InlineKeyboardMarkup:
     rows = []
     if BOT_USERNAME and BOT_USERNAME != "bot":
         rows.append([btn("Добавить в чат с правами", url=chatbot_link(), style="success")])
+    rows.append([btn("Настройки", "chatbot:set", "settings")])
     rows.append([btn("Игры", "menu:games", "games"), btn("Назад", "menu:main", "door")])
     return kb(*rows)
+
+
+def chatbot_settings_text() -> str:
+    return (f"{E('settings')} <b>НАСТРОЙКИ ЧАТ-БОТА</b>\n\n"
+            f"🛡 Антиспам: <b>{'включён' if chat_flag(CHAT_SPAM_KEY) else 'выключен'}</b>\n"
+            f"Флуд и повторы удаляются, предупреждение исчезает само.\n\n"
+            f"🔞 Запрет 18+: <b>{'включён' if chat_flag(CHAT_NSFW_KEY) else 'выключен'}</b>\n"
+            f"Сообщения с матом 18+ и взрослыми ссылками удаляются.\n\n"
+            f"<i>Менять может админ чата или владелец бота. Для удаления сообщений боту нужны права администратора.</i>")
+
+
+def chatbot_settings_kb() -> InlineKeyboardMarkup:
+    def mark(on: bool) -> str:
+        return "✅ " if on else "❌ "
+    return kb([btn(mark(chat_flag(CHAT_SPAM_KEY)) + "Антиспам", "chatbot:t:spam", "shield")],
+              [btn(mark(chat_flag(CHAT_NSFW_KEY)) + "Запрет 18+", "chatbot:t:nsfw", "lock")],
+              [btn("Назад", "chatbot:menu", "door")])
+
+
+async def _can_chat_settings(cb: CallbackQuery) -> bool:
+    if cb.from_user.id == OWNER_ID:
+        return True
+    if cb.message.chat.type == "private":
+        return False
+    try:
+        mem = await bot.get_chat_member(cb.message.chat.id, cb.from_user.id)
+        return mem.status in ("creator", "administrator")
+    except Exception:
+        return False
+
+
+@dp.callback_query(F.data == "chatbot:set")
+async def cb_chatbot_set(cb: CallbackQuery):
+    if not await _can_chat_settings(cb):
+        return await ans(cb, "Менять настройки может админ чата", True)
+    await safe_edit(cb, chatbot_settings_text(), chatbot_settings_kb())
+    await ans(cb)
+
+
+@dp.callback_query(F.data.startswith("chatbot:t:"))
+async def cb_chatbot_toggle(cb: CallbackQuery):
+    if not await _can_chat_settings(cb):
+        return await ans(cb, "Менять настройки может админ чата", True)
+    what = cb.data.split(":")[-1]
+    key = CHAT_SPAM_KEY if what == "spam" else CHAT_NSFW_KEY
+    chat_flag_set(key, not chat_flag(key))
+    await safe_edit(cb, chatbot_settings_text(), chatbot_settings_kb())
+    await ans(cb, "Сохранено")
+
+
+@dp.callback_query(F.data == "chatbot:menu")
+async def cb_chatbot_menu(cb: CallbackQuery):
+    lines = ["<b>КОМАНДЫ ДЛЯ ЧАТА</b>", ""]
+    lines += [f"<code>{c}</code> — {d}" for c, d in CHATBOT_HELP]
+    await safe_edit(cb, box(*lines), chatbot_kb())
+    await ans(cb)
 
 
 @dp.message(Command("chatbot", "чатбот"))
@@ -14616,6 +15217,40 @@ def nft_buy(uid: int, kind: str = "redo", source: str = "balance") -> dict:
 
 def redo_buy(uid: int, source: str = "balance") -> dict:
     return nft_buy(uid, "redo", source)
+
+
+# PEPE_SKIN_V1: обычную Plush Pepe можно отдельно улучшить в кота, маску или ёлку.
+PEPE_UPG = {"cat": 40_000_000, "mask": 40_000_000, "tree": 15_000_000}
+
+
+def pepe_upgrade(uid: int, nid: int, target: str) -> dict:
+    target = str(target or "").strip().lower()
+    if target not in PEPE_UPG:
+        return {"ok": False, "err": "Такого скина нет"}
+    n = q("SELECT * FROM nft_items WHERE id=? AND owner_id=?", (int(nid), int(uid)), one=True)
+    if not n:
+        return {"ok": False, "err": "NFT не найден"}
+    if nft_kind(n) != "pepe":
+        return {"ok": False, "err": "Улучшать можно только обычную Plush Pepe"}
+    price = int(PEPE_UPG[target])
+    if not spend(uid, price):
+        return {"ok": False, "err": f"Нужно {fmt(price)} RCOIN"}
+    coll = COLLECTIONS[target]
+    try:
+        no = next_collection_no(target)
+        x("UPDATE nft_items SET kind=?, name=?, price=?, base_name=? WHERE id=?",
+          (target, f"{coll['name']} #{no}", int(nft_value(n) + price), coll["name"], int(nid)))
+        try:
+            make_nft_image(int(nid))
+        except Exception:
+            log.debug("pepe upgrade image", exc_info=True)
+    except Exception:
+        log.exception("pepe_upgrade")
+        add_coin(uid, price)
+        return {"ok": False, "err": "Не удалось улучшить — деньги возвращены"}
+    item = q("SELECT * FROM nft_items WHERE id=?", (int(nid),), one=True)
+    return {"ok": True, "msg": f"Pepe улучшена в «{coll['name']}»", "item": nft_public(item),
+            "balance": get_user(uid)["balance_coin"]}
 
 
 # =====================================================================
@@ -20552,7 +21187,7 @@ def api_nft_state(u, body):
         it["emoji_id"] = nft_emoji_id(r["id"])
         items.append(it)
     return {"ok": True, "balance_id": bid, "profile_id": pid, "items": items,
-            "is_admin": is_admin(uid), "balance": uu["balance_coin"]}
+            "is_admin": is_admin(uid), "balance": uu["balance_coin"], "pepe_upg": PEPE_UPG}
 
 
 def api_nft_upgrade(u, body):
@@ -20566,11 +21201,47 @@ def api_nft_upgrade(u, body):
     return {"ok": True, "msg": msg, "balance": get_user(u["user_id"])["balance_coin"]}
 
 
+def api_pepe_upgrade(u, body):
+    try:
+        nid = int(body.get("id") or 0)
+    except (TypeError, ValueError):
+        return w_err("NFT не найден")
+    res = pepe_upgrade(u["user_id"], nid, str(body.get("target") or ""))
+    if not res.get("ok"):
+        return res
+    return res
+
+
 def api_cases_state(u, body):
+    uid = u["user_id"]
+    uu = get_user(uid)
+    inv = case_inv_get(uid)
     return {"ok": True, "cases": [{"key": c["key"], "name": c["name"], "price": c["price"],
+                                    "rbp": case_rbp_price(c["price"]),
                                     "icon": c["icon"], "tag": c["tag"], "accent": c["accent"],
                                     "names": c["names"][:4]} for c in CASES],
-            "balance": get_user(u["user_id"])["balance_coin"]}
+            "inventory": [{"key": k, "name": CASE_BY_KEY[k]["name"], "accent": CASE_BY_KEY[k]["accent"]} for k in inv],
+            "balance": uu["balance_coin"], "rbp": uu["balance_point"]}
+
+
+def api_case_buy(u, body):
+    res = case_buy(u["user_id"], str(body.get("key", "")), str(body.get("currency") or "rcoin"))
+    if res.get("ok"):
+        uu = get_user(u["user_id"])
+        res["balance"] = uu["balance_coin"]
+        res["rbp"] = uu["balance_point"]
+    return res
+
+
+def api_case_inv_open(u, body):
+    try:
+        idx = int(body.get("index") or 0)
+    except (TypeError, ValueError):
+        return w_err("Кейс не найден")
+    res = case_inv_open(u["user_id"], idx)
+    if res.get("ok"):
+        res["balance"] = get_user(u["user_id"])["balance_coin"]
+    return res
 
 
 def api_case_open(u, body):
